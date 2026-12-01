@@ -20,11 +20,21 @@ import type { ChatSource } from './chat.types'
 
 export type { ChatSource } from './chat.types'
 
+/** 图谱相关 */
+import { formatGraphSystemText, GraphBuildService } from '../pipeline/graph-build.service'
+import { accessFromUser } from '../document/document-access'
+
 const EXCERPT_LEN = 200
 const CITATION_RE = /\[(\d+)\]/g
 
 /**
- * RAG 对话：kh_chunk 混合检索（关键词 + 向量 + RRF + rerank）→ LLM 作答。
+ * 非流式 Agentic RAG：意图路由 → 知识库与图谱并行检索（不足则改写再查）→ 按需联网 → 作答。
+ * 流程：意图路由 → 知识库与图谱并行检索（不足则改写再查）→ 按需联网 → 作答。
+ * 1. 意图路由：根据用户问题，确定意图，并生成意图路由。
+ * 2. 知识库与图谱并行检索：根据意图路由，并行检索知识库和图谱。
+ * 3. 按需联网：如果知识库和图谱不足，则按需联网。
+ * 4. 作答：根据知识库、图谱和联网结果，生成回答。
+ * 5. 返回结果：返回结果包括答案、来源、知识库、图谱和联网结果。
  */
 @Injectable()
 export class AiChatService {
@@ -40,6 +50,7 @@ export class AiChatService {
     private readonly longMemory: ChatLongMemoryService,
     private readonly queryRewrite: ChatQueryRewriteService,
     private readonly webSearch: WebSearchService,
+    private readonly graph: GraphBuildService,
   ) {
     const apiKey =
       config.get<string>('BAITONG_OPENAI_API_KEY') ||
@@ -90,29 +101,42 @@ export class AiChatService {
     const memHitsP = user
       ? this.longMemory.search(user.userId, sessionId, plan.query)
       : Promise.resolve({ user: [] as string[], session: [] as string[] })
-    // 非流式没有 Agent 工具环，但检索仍走同一套：评估切题，不足则改写再查。
 
+    // 图谱与知识库同一层：意图确定后再并行检索，不和 classify 抢跑。
+    const access = user ? accessFromUser(user) : undefined
+    // 知识库检索
+    const kbP = plan.allowRetrieve
+      ? retrieveUntilRelevant({
+          question: trimmed,
+          query: plan.query,
+          topK,
+          user,
+          retrieval: this.retrieval,
+          rewrite: this.queryRewrite,
+        })
+      : Promise.resolve(undefined)
+
+    // 图谱检索
+    const graphP =
+      plan.allowGraph && user && access && plan.graphQueries.length
+        ? this.graph.retrieveForChat(plan.graphQueries, 8, access)
+        : Promise.resolve(undefined)
+
+    const [retrieved, graphHit] = await Promise.all([kbP, graphP])
     let hits = [] as ChunkHit[]
     let kbInsufficient = false
     let searchQuery = plan.query || trimmed
-    if (plan.allowRetrieve) {
-      const retrieved = await retrieveUntilRelevant({
-        question: trimmed,
-        query: plan.query,
-        topK,
-        user,
-        retrieval: this.retrieval,
-        rewrite: this.queryRewrite,
-      })
+    if (retrieved) {
       hits = retrieved.hits
       kbInsufficient = !retrieved.eval.ok
       searchQuery = retrieved.usedQuery || searchQuery
     }
+    const hasGraph = Boolean(graphHit?.entities.length || graphHit?.relations.length)
     const web =
       plan.allowWeb && (!plan.allowRetrieve || kbInsufficient) ? await this.webSearch.search(searchQuery) : undefined
     const memHits = await memHitsP
 
-    if (plan.intent === 'kb' && kbInsufficient) {
+    if (plan.intent === 'kb' && kbInsufficient && !hasGraph) {
       const empty = {
         answer: '知识库里没有相关内容。',
         sources: [] as ChatSource[],
@@ -123,7 +147,7 @@ export class AiChatService {
 
       if (user && session) {
         await this.shortMemory.appendTurn(user.userId, session.id, history, trimmed, empty.answer)
-        this.longMemory.rememberTurn(user.userId, session.id, trimmed, empty.answer)
+        await this.longMemory.rememberTurn(user.userId, session.id, trimmed, empty.answer)
       }
       return { sessionId: session?.id ?? sessionId ?? null, ...empty }
     }
@@ -133,6 +157,8 @@ export class AiChatService {
     }
 
     const memoryMsg = this.longMemory.buildSystemMessage(memHits)
+    const graphMsg = graphHit ? formatGraphSystemText(graphHit) : ''
+
     const parts: string[] = []
     if (hits.length) parts.push(`知识库资料：\n${this.buildContext(hits)}`)
     if (web) parts.push(`联网结果：\n${this.buildWebContext(web)}`)
@@ -142,6 +168,7 @@ export class AiChatService {
     const response = await this.llm.invoke([
       new SystemMessage(this.buildSystemPrompt(plan.intent, Boolean(hits.length), web)),
       ...(memoryMsg ? [memoryMsg] : []),
+      ...(graphMsg ? [new SystemMessage(graphMsg)] : []),
       ...history,
       new HumanMessage(userTurn),
     ])

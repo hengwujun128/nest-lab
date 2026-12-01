@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-11-02 17:02:32
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-11-27 16:49:16
+ * @LastEditTime: 2026-12-01 21:08:23
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/ai/chat-query-rewrite.service.ts
  */
@@ -73,13 +73,14 @@ export type ChatRoutePlan = {
   intent: ChatIntent // 具体意图
   label: string // 意图在过程条上的中文名
   /** 消解指代后的独立短查询，给 RAG / 联网用 */
-  // 可独立检索的一句中文短查询，消解指代。闲聊/偏好可原样
   query: string
+  /** 图谱用的短实体名，如 发票 / 报销 / 差旅；整句不能拿去对图 */
+  graphQueries: string[]
   /** kb / kb_then_web 才挂 retrieve_knowledge */
-  // 是否允许检索知识库
   allowRetrieve: boolean
+  /** 与 allowRetrieve 相同：要查知识库的轮次才查图谱 */
+  allowGraph: boolean
   /** web / kb_then_web 才挂 web_search */
-  // 是否允许联网搜索
   allowWeb: boolean
 }
 
@@ -119,6 +120,10 @@ const routeSchema = z.object({
       'chitchat=寒暄闲聊；profile=只改用户自己的名字/偏好；kb=制度流程岗位系统；web=只要公开时效信息；kb_then_web=先查库不够再搜网',
     ),
   standalone_query: z.string().describe('可独立检索的一句中文短查询，消解指代。闲聊/偏好可原样'),
+  graph_queries: z
+    .array(z.string())
+    .optional()
+    .describe('图谱短实体名：2～6 个、每个 2～8 字。闲聊/偏好/纯联网必须空数组'),
 })
 
 /** 检索切题评估的结构化输出 */
@@ -321,13 +326,15 @@ export class ChatQueryRewriteService {
   }
 
   /** 意图 → 工具开关。识别失败时 classify 会落到 kb，避免内部问题漏检。 */
-  private toPlan(intent: ChatIntent, query: string): ChatRoutePlan {
+  private toPlan(intent: ChatIntent, query: string, graphQueries?: string[]): ChatRoutePlan {
     const kb = intent === 'kb' || intent === 'kb_then_web'
     return {
       intent,
       label: INTENT_LABEL[intent],
       query,
+      graphQueries: kb ? (graphQueries ?? []).map((q) => q.trim()).filter(Boolean) : [],
       allowRetrieve: kb,
+      allowGraph: kb,
       allowWeb: intent === 'web' || intent === 'kb_then_web',
     }
   }

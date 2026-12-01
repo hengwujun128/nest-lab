@@ -21,6 +21,10 @@ import type { ChatSource } from './chat.types'
 import type { ChatStreamDto } from './dto/chat-stream.dto'
 import type { ChunkHit } from '../pipeline/types/pipeline.types'
 
+/* ---------------------------------- 图谱相关 ---------------------------------- */
+import { formatGraphContext, GraphBuildService, type GraphChatHit } from '../pipeline/graph-build.service'
+import { accessFromUser } from '../document/document-access'
+
 /** 引用摘录截断长度（字符） */
 const EXCERPT_LEN = 200
 
@@ -45,11 +49,15 @@ type KhUIMessage = UIMessage<
       intent: ChatRoutePlan['intent']
       label: string
       query: string
-      allowRetrieve: boolean
-      allowWeb: boolean
+      graphQueries: string[] // 图谱用的短实体名，如 发票 / 报销 / 差旅；整句不能拿去对图
+      allowRetrieve: boolean // kb / kb_then_web 才挂 retrieve_knowledge
+      allowGraph: boolean // 与 allowRetrieve 相同：要查知识库的轮次才查图谱
+      allowWeb: boolean // web / kb_then_web 才挂 web_search
     }
     /** 检索切题评估卡 */
     eval: RetrieveEval
+    /** 图谱实体与关系 */
+    graph: GraphChatHit[]
     session: { sessionId: string }
   }
 >
@@ -68,6 +76,7 @@ export class AiStreamService {
     private readonly shortMemory: ChatShortMemoryService,
     private readonly longMemory: ChatLongMemoryService,
     private readonly queryRewrite: ChatQueryRewriteService,
+    private readonly graph: GraphBuildService,
   ) {
     const apiKey =
       config.get<string>('OPENAI_API_KEY') ||
@@ -94,7 +103,11 @@ export class AiStreamService {
       useResponsesApi: false,
       streamUsage: false,
       configuration: { baseURL },
-      modelKwargs: enableThinking ? { enable_thinking: true } : undefined,
+      // TIPS: 并行调用工具，提高响应速度
+      modelKwargs: {
+        ...(enableThinking ? { enable_thinking: true } : {}),
+        parallel_tool_calls: true, // 并行调用工具
+      },
     })
     // 摘要/分类不要开思考，结构化输出更容易稳
     this.compactLlm = new ChatOpenAI({
@@ -109,7 +122,14 @@ export class AiStreamService {
   }
 
   /**
-   * 按本轮意图挂工具。检索、改写、再检索由 Agent 循环调度，工具本身只做一步。
+   * 按本轮意图挂工具。知识库与图谱都是 Agent tool，首次应并行调用；改写/再检索由循环调度。
+   * @param user 用户
+   * @param topK 知识库检索条数
+   * @param persistSources 持久化源,主要用于具体命中后的溯源  
+   * @param writer 写入器,用于写入UIMessage
+   * @param plan 意图路由,用于确定本轮意图
+   * @param question 用户问题,用于确定本轮意图
+   * @returns Agent
    */
   private createTurnAgent(
     user: AuthUser,
@@ -124,6 +144,7 @@ export class AiStreamService {
     const queryRewrite = this.queryRewrite // 检索改写服务
     const search = this.webSearch // 联网搜索服务
     const logger = this.logger // 日志服务
+    const graph = this.graph
     const tools: StructuredToolInterface[] = [] // 工具列表
     let retrieveCount = 0 // 检索次数
     let lastRetrieve: Awaited<ReturnType<typeof retrieveAndGrade>> | undefined // 上次检索结果
@@ -175,7 +196,8 @@ export class AiStreamService {
           {
             name: 'retrieve_knowledge',
             description:
-              '检索企业知识库一次（仅当前用户可见文档）并评估是否切题。不会自动再查。eval.ok 为 false 时先 rewrite_query，再用新词再调本工具。本轮最多两次。',
+              // '检索企业知识库一次（仅当前用户可见文档）并评估是否切题。不会自动再查。eval.ok 为 false 时先 rewrite_query，再用新词再调本工具。本轮最多两次。',
+              '检索企业知识库一次（仅当前用户可见文档）并评估是否切题。不会自动再查。首次必须与 retrieve_graph 在同一次并行调用。eval.ok 为 false 时先 rewrite_query，再用新词再调本工具。本轮最多两次。',
             schema: z.object({
               query: z.string().min(1).describe('适合检索的关键词或短句'),
               topK: z.number().int().min(1).max(10).optional().describe('条数，默认与请求一致'),
@@ -234,6 +256,35 @@ export class AiStreamService {
         ),
       )
     }
+
+    // 如果允许图谱，则添加图谱工具
+    if (plan.allowGraph) {
+      tools.push(
+        tool(
+          async (input: { query: string }) => {
+            const keywords = [...plan.graphQueries, ...(input.query.trim() ? [input.query.trim()] : [])]
+            const hit = await graph.retrieveForChat(keywords, 8, accessFromUser(user))
+            writer.write({ type: 'data-graph', data: hit })
+            return {
+              query: hit.query,
+              entities: hit.entities,
+              relations: hit.relations,
+              documents: hit.documents,
+              context: formatGraphContext(hit),
+              insufficient: !hit.entities.length && !hit.relations.length,
+            }
+          },
+          {
+            name: 'retrieve_graph',
+            description:
+              '检索知识图谱实体与关系（仅当前用户可见文档抽取出的图）。入参必须是短实体名，多个用空格或 / 分隔，例如「发票 / 报销」，不要整句。首次检索知识库时必须与 retrieve_knowledge 在同一次并行调用。图谱只说明实体关系，不能当制度原文。仅当还要查其他实体名时再单独再调。',
+            schema: z.object({
+              query: z.string().min(1).describe('短实体名，多个用空格或 / 分隔，不要整句'),
+            }),
+          },
+        ),
+      )
+    }
     // 如果允许联网，则添加联网工具
     if (plan.allowWeb) {
       tools.push(
@@ -263,8 +314,8 @@ export class AiStreamService {
           summaryPrompt:
             '用中文简洁总结对话：话题、已确认结论、待办。不要写入知识库条文。\n\n待摘要的对话：\n{messages}\n\n摘要：',
         }),
-        /** 限制模型调用次数，防止模型无限循环 */
-        modelCallLimitMiddleware({ runLimit: 6, exitBehavior: 'end' }),
+        // TODO: 限制模型调用次数，防止模型无限循环, 限制模型调用工具的次数?
+        modelCallLimitMiddleware({ runLimit: 8, exitBehavior: 'end' }),
       ],
     })
   }
@@ -326,6 +377,8 @@ export class AiStreamService {
             intent: plan.intent,
             label: plan.label,
             query: plan.query,
+            graphQueries: plan.graphQueries,
+            allowGraph: plan.allowGraph,
             allowRetrieve: plan.allowRetrieve,
             allowWeb: plan.allowWeb,
           },
@@ -337,13 +390,16 @@ export class AiStreamService {
 
         // 处理长期记忆为 systemMessage(不同于短期记忆)，用于 Agent 循环的系统提示词
         const memoryMsg = this.longMemory.buildSystemMessage(memHits)
-        const humanParts = [
-          plan.allowRetrieve ? `建议检索词（可按问题改写后再检索）：${plan.query}` : '',
-          `用户问题：${question}`,
-        ].filter(Boolean)
-        const human = humanParts.join('\n\n')
+
+        // TODO: 这里不需要了
+        // const humanParts = [
+        //   plan.allowRetrieve ? `建议检索词（可按问题改写后再检索）：${plan.query}` : '',
+        //   `用户问题：${question}`,
+        // ].filter(Boolean)
+        // const human = humanParts.join('\n\n')
 
         // 创建 Agent，挂载不同的工具(根据意图识别的结果来挂载)、系统提示词、中间件
+        // const agent = this.createTurnAgent(user, topK, persistSources, writer, plan, human)
         const agent = this.createTurnAgent(user, topK, persistSources, writer, plan, question)
         if (!agent) {
           writer.write({
@@ -358,7 +414,7 @@ export class AiStreamService {
         const langchainStream = await agent.stream(
           {
             // 长期记忆+短期记忆+用户问题
-            messages: [...(memoryMsg ? [memoryMsg] : []), ...history, new HumanMessage(human)],
+            messages: [...(memoryMsg ? [memoryMsg] : []), ...history, new HumanMessage(question)],
           },
           // 只用 messages：tool_call 分片和 ToolMessage 已足够生成 tool-* 事件。
           // 再加 'tools' 时同一 toolCallId 会在下一步被 ToolMessage 再发一次 tool-input-start，前端出现重复卡片
@@ -486,7 +542,18 @@ function systemForPlan(plan: ChatRoutePlan) {
     '你是企业知识库助手，必须按 Agentic RAG 循环作答，不要跳步。' +
     '结合对话历史和记忆里的用户背景，但制度/流程以本轮检索资料为准。' +
     `本轮意图：${plan.label}。`
-  if (plan.allowRetrieve) {
+  if (plan.allowRetrieve && plan.allowGraph) {
+    const graphHint = plan.graphQueries.length ? plan.graphQueries.join(' / ') : '从问题抽出的短实体名'
+    prompt +=
+      `知识库建议检索词「${plan.query}」，图谱建议检索词「${graphHint}」。` +
+      '第一步必须在同一次回复里并行调用 retrieve_knowledge 和 retrieve_graph，两个都要调：' +
+      '不要先查库再决定是否查图，不要只调其中一个，也不要等一个返回再调另一个。' +
+      'retrieve_graph 的 query 必须是短实体名（空格或 / 分隔），不要整句。' +
+      '循环：① 并行检索；② 若知识库 eval.ok 则用文档 context 作答并标 [n]，图谱只看实体关系、不能当制度原文；' +
+      '③ 若 insufficient，先 rewrite_query，再用新词再次 retrieve_knowledge（知识库最多两次）；图谱词变了才再调 retrieve_graph；' +
+      '④ 两次后仍不足再考虑联网。eval.ok 后不要再检索、不要改写。不要第三次 retrieve_knowledge。' +
+      '图谱为空不要编造关系。不要用记忆替代文档。'
+  } else if (plan.allowRetrieve) {
     prompt +=
       `建议检索词「${plan.query}」，可改写成更准的 query。` +
       '循环：① retrieve_knowledge；② 若 eval.ok 则用 context 作答并标 [n]；' +
@@ -495,6 +562,9 @@ function systemForPlan(plan: ChatRoutePlan) {
       '不要用记忆替代文档。'
   } else {
     prompt += '不要调用 retrieve_knowledge 或 rewrite_query。'
+  }
+  if (!plan.allowGraph) {
+    prompt += '不要调用 retrieve_graph。'
   }
   if (plan.intent === 'chitchat') {
     prompt += '这是闲聊，直接回应，不要调用任何工具。'
