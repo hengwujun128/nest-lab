@@ -83,10 +83,10 @@ export class AiStreamService {
 
     if (!apiKey) return
 
-    // 思考模式低温易陷入「等等…最终回应…」死循环，思考溢出到 content；Qwen 官方建议 0.6 / 0.95
     this.llm = new ChatOpenAI({
       apiKey,
       model: modelName,
+      // 思考模式低温易陷入「等等…最终回应…」死循环，思考溢出到 content；Qwen 官方建议 0.6 / 0.95
       temperature: enableThinking ? 0.6 : 0.2,
       topP: enableThinking ? 0.95 : undefined,
       timeout: Number(config.get('AI_CHAT_TIMEOUT_MS', 60000)),
