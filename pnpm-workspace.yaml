@@ -5,6 +5,7 @@ allowBuilds:
   '@swc/core': true
   better-sqlite3: false
   core-js: false
+  protobufjs: false
   tesseract.js: false
 
 catalog:
@@ -71,3 +72,7 @@ catalog:
   nodemailer: 10.0.9
   ai: ^7.0.138
   mem0ai: ^3.3.1
+  '@langfuse/langchain': 6.2.0
+  '@langfuse/otel': 6.2.0
+  '@langfuse/tracing': 6.2.0
+  '@opentelemetry/sdk-node': 0.302.0

@@ -41,6 +41,8 @@ import { AiModule } from './ai/ai.module'
 /* ----------------------------------- V13 ---------------------------------- */
 import { AiSessionEntity } from './ai/entities/ai-session.entity'
 import { AiMessageEntity } from './ai/entities/ai-message.entity'
+import { LangfuseLifecycle } from './observability/langfuse.lifecycle'
+import { startLangfuse } from './observability/langfuse'
 
 @Module({
   imports: [
@@ -112,6 +114,8 @@ import { AiMessageEntity } from './ai/entities/ai-message.entity'
     AiModule,
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [AppService, LangfuseLifecycle],
 })
 export class AppModule {}
+
+startLangfuse()
