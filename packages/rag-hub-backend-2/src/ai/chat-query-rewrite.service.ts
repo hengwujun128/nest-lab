@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-11-02 17:02:32
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-12-01 21:08:23
+ * @LastEditTime: 2026-12-07 11:19:11
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/ai/chat-query-rewrite.service.ts
  */
@@ -112,7 +112,7 @@ const INTENT_LABEL: Record<ChatIntent, string> = {
   kb_then_web: '知识库，不足则联网',
 }
 
-/** 意图识别的结构化输出 */
+/** TIPS:意图识别的结构化输出 */
 const routeSchema = z.object({
   intent: z
     .enum(CHAT_INTENTS)

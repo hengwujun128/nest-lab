@@ -49,7 +49,7 @@ type KhUIMessage = UIMessage<
       intent: ChatRoutePlan['intent']
       label: string
       query: string
-      graphQueries: string[] // 图谱用的短实体名，如 发票 / 报销 / 差旅；整句不能拿去对图
+      graphQueries: string[] // 图谱用的短实体名，如 发票 |报销 | 差旅；整句不能拿去对图
       allowRetrieve: boolean // kb / kb_then_web 才挂 retrieve_knowledge
       allowGraph: boolean // 与 allowRetrieve 相同：要查知识库的轮次才查图谱
       allowWeb: boolean // web / kb_then_web 才挂 web_search
@@ -57,7 +57,7 @@ type KhUIMessage = UIMessage<
     /** 检索切题评估卡 */
     eval: RetrieveEval
     /** 图谱实体与关系 */
-    graph: GraphChatHit[]
+    graph: GraphChatHit
     session: { sessionId: string }
   }
 >

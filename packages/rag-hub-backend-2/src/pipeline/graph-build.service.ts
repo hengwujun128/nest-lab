@@ -6,6 +6,7 @@ import { ChunkingService } from './chunking.service'
 import { ExtractionService } from './extraction.service'
 import { ExtractionResult, PipelineDocument } from './types/pipeline.types'
 import { neo4jAccessParams, neo4jDocumentAccessWhere, type DocumentAccessScope } from '../document/document-access'
+import { CYPHER } from './cypher'
 
 /** TIPS:对话 RAG 用的图谱命中：实体 + 关系类型 + 来源文档 */
 export type GraphChatHit = {
@@ -546,48 +547,12 @@ export class GraphBuildService implements OnModuleInit, OnModuleDestroy {
     }
     if (!kws.length) return empty
 
-    const cap = Math.min(Math.max(limit, 1), 20)
-    const vis = neo4jAccessParams(scope)
-    const session = this.driver.session()
+    const cap = Math.min(Math.max(limit, 1), 20) // 限制返回的实体数量
+    const vis = neo4jAccessParams(scope) // 文档访问范围
+    const session = this.driver.session() // 图谱会话
     try {
-      // 先找实体：短词对 name/aliases 做相等、前缀、后缀（不用 CONTAINS，避免「发票」命中长标题）
-      const entResult = await session.run(
-        `
-        MATCH (e:KnowledgeEntity)
-        WHERE any(kw IN $kws WHERE
-          toLower(e.name) = toLower(kw)
-          // 《差旅管理办法》去书名号后，可用「差旅」做前缀
-          OR toLower(replace(replace(e.name, '《', ''), '》', '')) STARTS WITH toLower(kw)
-          OR toLower(e.name) ENDS WITH toLower(kw)
-          // 抽取时写入的别名，规则与 name 相同
-          OR any(a IN coalesce(e.aliases, []) WHERE
-            toLower(toString(a)) = toLower(kw)
-            OR toLower(toString(a)) STARTS WITH toLower(kw)
-            OR toLower(toString(a)) ENDS WITH toLower(kw)
-          )
-        )
-        // 非超管：实体必须出现在当前用户可见文档的分块里
-        AND (
-          $unrestricted OR EXISTS {
-            MATCH (d:KnowledgeDocument)-[:HAS_CHUNK]->(:DocumentChunk)-[:MENTIONS]->(e)
-            WHERE ${neo4jDocumentAccessWhere('d')}
-          }
-        )
-        RETURN e.name AS name, e.type AS type, e.description AS description
-        // 全名相等优先，其次前后缀，最后靠别名命中的；同档取更短的名字
-        ORDER BY
-          CASE
-            WHEN any(kw IN $kws WHERE toLower(e.name) = toLower(kw)) THEN 0
-            WHEN any(kw IN $kws WHERE toLower(e.name) STARTS WITH toLower(kw)
-              OR toLower(e.name) ENDS WITH toLower(kw)) THEN 1
-            ELSE 2
-          END,
-          size(e.name)
-        LIMIT $limit
-        `,
-        { kws, limit: neo4j.int(cap), ...vis },
-      )
-      //
+      // 先找实体：短词对 name/aliases 做相等、前缀、后缀
+      const entResult = await session.run(CYPHER.chatEntities, { kws, limit: neo4j.int(cap), ...vis })
       const entities = entResult.records.map((record) => ({
         name: record.get('name') as string,
         type: (record.get('type') as string) ?? null,
@@ -600,17 +565,7 @@ export class GraphBuildService implements OnModuleInit, OnModuleDestroy {
       }
 
       // 只取本轮命中实体之间的边，不要扩到图上其它节点
-      const relResult = await session.run(
-        `
-        MATCH (a:KnowledgeEntity)-[r:RELATED_TO]->(b:KnowledgeEntity)
-        WHERE a.name IN $names AND b.name IN $names
-        // 边上没写具体关系类型时，展示用「关联」
-        RETURN a.name AS source,
-               coalesce(nullif(r.relation, 'RELATED_TO'), '关联') AS relation,
-               b.name AS target
-        `,
-        { names },
-      )
+      const relResult = await session.run(CYPHER.chatRelations, { names })
       const seen = new Set<string>()
       const relations: GraphChatHit['relations'] = []
       for (const record of relResult.records) {
@@ -624,16 +579,7 @@ export class GraphBuildService implements OnModuleInit, OnModuleDestroy {
       }
 
       // 这些实体来自哪些当前用户可见的文档（给前端/模型当来源，不当制度原文）
-      const docResult = await session.run(
-        `
-        MATCH (d:KnowledgeDocument)-[:HAS_CHUNK]->(:DocumentChunk)-[:MENTIONS]->(e:KnowledgeEntity)
-        WHERE e.name IN $names
-          AND ($unrestricted OR ${neo4jDocumentAccessWhere('d')})
-        RETURN DISTINCT d.id AS documentId, d.title AS title
-        LIMIT 8
-        `,
-        { names, ...vis },
-      )
+      const docResult = await session.run(CYPHER.chatDocuments, { names, ...vis })
       const documents = docResult.records.map((record) => ({
         documentId: record.get('documentId') as string,
         title: (record.get('title') as string) ?? '',
