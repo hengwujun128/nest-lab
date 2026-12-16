@@ -24,6 +24,23 @@ export type { ChatSource } from './chat.types'
 import { formatGraphSystemText, GraphBuildService } from '../pipeline/graph-build.service'
 import { accessFromUser } from '../document/document-access'
 
+/** 评测 相关*/
+import type { ChatEvalHit, ChatEvalSnapshot } from './eval/eval.types'
+import { withObservation, withTraceAttrs } from '../observability/langfuse'
+
+export type ChatOptions = {
+  /** 默认 true：写入会话与记忆。评测脚本关。 */
+  persist?: boolean
+  /** 附带评测快照 */
+  includeEval?: boolean
+}
+
+export type ChatResult = {
+  sessionId: string | null
+  answer: string
+  sources: ChatSource[]
+  eval?: ChatEvalSnapshot
+}
 const EXCERPT_LEN = 200
 const CITATION_RE = /\[(\d+)\]/g
 
@@ -87,7 +104,9 @@ export class AiChatService {
    *
    * @memberOf AiChatService
    * */
-  async chat(question: string, topK = 5, user: AuthUser, sessionId?: string) {
+  async chat(question: string, topK = 5, user: AuthUser, sessionId?: string, options?: ChatOptions) {
+    const persist = options?.persist !== false
+    const includeEval = Boolean(options?.includeEval)
     // 去除问题两端的空白字符
     const trimmed = question.trim()
 
@@ -96,15 +115,44 @@ export class AiChatService {
       return { sessionId: sessionId ?? null, answer: '请输入问题。', sources: [] as ChatSource[] }
     }
 
+    return withObservation('ai-chat', (update) =>
+      withTraceAttrs(
+        {
+          userId: user?.userId,
+          sessionId,
+          tags: ['ai-chat', 'agentic-rag'],
+        },
+        () =>
+          this.runChatTurn({
+            trimmed,
+            topK,
+            user,
+            sessionId,
+            persist,
+            includeEval,
+            update,
+          }),
+      ),
+    )
+  }
+
+  private async runChatTurn(opts: {
+    trimmed: string
+    topK: number
+    user: AuthUser
+    sessionId?: string
+    persist: boolean
+    includeEval: boolean
+    update: (fields: Record<string, unknown>) => void
+  }): Promise<ChatResult> {
+    const { trimmed, topK, user, sessionId, persist, includeEval, update } = opts
     const history = user ? await this.loadWorkingHistory(user.userId, sessionId) : []
     const plan = await this.queryRewrite.classify(trimmed, history)
     const memHitsP = user
       ? this.longMemory.search(user.userId, sessionId, plan.query)
       : Promise.resolve({ user: [] as string[], session: [] as string[] })
-
     // 图谱与知识库同一层：意图确定后再并行检索，不和 classify 抢跑。
     const access = user ? accessFromUser(user) : undefined
-    // 知识库检索
     const kbP = plan.allowRetrieve
       ? retrieveUntilRelevant({
           question: trimmed,
@@ -116,7 +164,6 @@ export class AiChatService {
         })
       : Promise.resolve(undefined)
 
-    // 图谱检索
     const graphP =
       plan.allowGraph && user && access && plan.graphQueries.length
         ? this.graph.retrieveForChat(plan.graphQueries, 8, access)
@@ -136,20 +183,58 @@ export class AiChatService {
       plan.allowWeb && (!plan.allowRetrieve || kbInsufficient) ? await this.webSearch.search(searchQuery) : undefined
     const memHits = await memHitsP
 
+    const snapshot = (answer: string): ChatEvalSnapshot => ({
+      question: trimmed,
+      answer,
+      intent: plan.intent,
+      allowRetrieve: plan.allowRetrieve,
+      allowGraph: plan.allowGraph,
+      allowWeb: plan.allowWeb,
+      graphQueries: plan.graphQueries,
+      retrieveCount: retrieved?.retrieveCount ?? 0,
+      rewritten: Boolean(retrieved?.eval.retried),
+      retryQuery: retrieved?.eval.retryQuery,
+      retrieveEval: retrieved?.eval,
+      graphUsed: Boolean(graphHit),
+      webUsed: Boolean(web),
+      rawHits: (retrieved?.rawHits ?? []).map(toEvalHit),
+      gradedHits: hits.map(toEvalHit),
+      webSnippet: web ? web.error || web.items.map((i) => `${i.title}\n${i.url}\n${i.snippet}`).join('\n') : '',
+    })
+
+    const finish = (answer: string, sources: ChatSource[], sid: string | null): ChatResult => {
+      const evalSnap = snapshot(answer)
+      update({
+        input: { question: trimmed },
+        output: { answer, intent: plan.intent, eval: retrieved?.eval },
+        metadata: {
+          intent: plan.intent,
+          retrieveCount: evalSnap.retrieveCount,
+          hitTitles: evalSnap.rawHits.map((h) => h.documentTitle),
+        },
+      })
+      return {
+        sessionId: sid,
+        answer,
+        sources,
+        ...(includeEval ? { eval: evalSnap } : {}),
+      }
+    }
+
     if (plan.intent === 'kb' && kbInsufficient && !hasGraph) {
       const empty = {
         answer: '知识库里没有相关内容。',
         sources: [] as ChatSource[],
       }
-      const session = user
-        ? await this.sessions.appendTurn(user.userId, sessionId, trimmed, empty.answer, empty.sources)
-        : null
-
-      if (user && session) {
+      const session =
+        persist && user
+          ? await this.sessions.appendTurn(user.userId, sessionId, trimmed, empty.answer, empty.sources)
+          : null
+      if (persist && user && session) {
         await this.shortMemory.appendTurn(user.userId, session.id, history, trimmed, empty.answer)
-        await this.longMemory.rememberTurn(user.userId, session.id, trimmed, empty.answer)
+        this.longMemory.rememberTurn(user.userId, session.id, trimmed, empty.answer)
       }
-      return { sessionId: session?.id ?? sessionId ?? null, ...empty }
+      return finish(empty.answer, empty.sources, session?.id ?? sessionId ?? null)
     }
 
     if (!this.llm) {
@@ -158,12 +243,10 @@ export class AiChatService {
 
     const memoryMsg = this.longMemory.buildSystemMessage(memHits)
     const graphMsg = graphHit ? formatGraphSystemText(graphHit) : ''
-
     const parts: string[] = []
     if (hits.length) parts.push(`知识库资料：\n${this.buildContext(hits)}`)
     if (web) parts.push(`联网结果：\n${this.buildWebContext(web)}`)
     parts.push(`用户问题：${trimmed}`)
-
     const userTurn = parts.join('\n\n')
     const response = await this.llm.invoke([
       new SystemMessage(this.buildSystemPrompt(plan.intent, Boolean(hits.length), web)),
@@ -178,14 +261,15 @@ export class AiChatService {
     const sources = this.toCitedSources(answer, hits)
     this.logger.log(`RAG 对话完成：hits=${hits.length}, cited=${sources.length}, answerLength=${answer.length}`)
 
-    const session = user ? await this.sessions.appendTurn(user.userId, sessionId, trimmed, answer, sources) : null
+    const session =
+      persist && user ? await this.sessions.appendTurn(user.userId, sessionId, trimmed, answer, sources) : null
 
-    if (user && session) {
+    if (persist && user && session) {
       await this.shortMemory.appendTurn(user.userId, session.id, history, trimmed, answer)
       void this.longMemory.rememberTurn(user.userId, session.id, trimmed, answer)
     }
 
-    return { sessionId: session?.id ?? sessionId ?? null, answer, sources }
+    return finish(answer, sources, session?.id ?? sessionId ?? null)
   }
 
   private async loadWorkingHistory(userId: string, sessionId: string | undefined): Promise<BaseMessage[]> {
@@ -264,5 +348,16 @@ export class AiChatService {
     }
     prompt += '若资料不足以回答，明确说不知道。回答简洁，必要时列出条目。'
     return prompt
+  }
+}
+
+function toEvalHit(hit: ChunkHit): ChatEvalHit {
+  const text = hit.content.replace(/\s+/g, ' ').trim()
+  return {
+    documentId: hit.documentId,
+    documentTitle: hit.documentTitle,
+    heading: hit.heading,
+    score: hit.score,
+    excerpt: text.length > 400 ? `${text.slice(0, 400)}...` : text,
   }
 }

@@ -21,7 +21,7 @@ import { CreateSessionDto, QuerySessionDto, UpdateSessionDto } from './dto/sessi
 import { RequirePermission } from '../auth/decorators/require-permission.decorator'
 import { PermissionCode } from '../common/constants/permissions'
 import { CurrentUser } from '../auth/decorators/current-user.decorator'
-import { AiStreamService } from './ai-stream.service'
+import { AiStreamService } from './ai-stream.service-old'
 
 import type { AuthUser } from '../auth/auth-user.interface'
 

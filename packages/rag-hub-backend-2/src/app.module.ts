@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-07-21 16:44:36
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-10-13 16:00:17
+ * @LastEditTime: 2026-12-16 14:00:58
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/app.module.ts
  */
@@ -41,8 +41,6 @@ import { AiModule } from './ai/ai.module'
 /* ----------------------------------- V13 ---------------------------------- */
 import { AiSessionEntity } from './ai/entities/ai-session.entity'
 import { AiMessageEntity } from './ai/entities/ai-message.entity'
-import { LangfuseLifecycle } from './observability/langfuse.lifecycle'
-import { startLangfuse } from './observability/langfuse'
 
 @Module({
   imports: [
@@ -114,8 +112,6 @@ import { startLangfuse } from './observability/langfuse'
     AiModule,
   ],
   controllers: [AppController],
-  providers: [AppService, LangfuseLifecycle],
+  providers: [AppService],
 })
 export class AppModule {}
-
-startLangfuse()

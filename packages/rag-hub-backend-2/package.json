@@ -30,6 +30,7 @@
     "@langchain/core": "catalog:",
     "@langchain/openai": "catalog:",
     "@langchain/textsplitters": "catalog:",
+    "@langfuse/client": "catalog:",
     "@langfuse/langchain": "catalog:",
     "@langfuse/otel": "catalog:",
     "@langfuse/tracing": "catalog:",

@@ -11,7 +11,7 @@ import { PipelineModule } from '../pipeline/pipeline.module'
 
 import { AiChatService } from './ai-chat.service'
 import { ChatSessionService } from './chat-session.service'
-import { AiStreamService } from './ai-stream.service'
+import { AiStreamService } from './ai-stream.service-old'
 import { AiController } from './ai.controller'
 
 import { HybridRetrievalService } from './hybrid-retrieval.service'

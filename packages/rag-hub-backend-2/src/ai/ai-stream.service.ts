@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import { createUIMessageStream, pipeUIMessageStreamToResponse, type UIMessage, type UIMessageStreamWriter } from 'ai'
+
 import { toUIMessageStream } from '@ai-sdk/langchain'
 import { ChatOpenAI } from '@langchain/openai'
 import { HumanMessage, type BaseMessage } from '@langchain/core/messages'
@@ -13,20 +14,28 @@ import { ChatSessionService } from './chat-session.service'
 import { ChatShortMemoryService } from './chat-short-memory.service'
 import { ChatLongMemoryService } from './chat-long-memory.service'
 import { ChatQueryRewriteService, type ChatRoutePlan } from './chat-query-rewrite.service'
-import { retrieveAndGrade, type RetrieveEval } from './agentic-retrieve'
-import { WebSearchService } from './web-search.service'
+import { retrieveAndGrade, type GradedRetrieve, type RetrieveEval } from './agentic-retrieve'
+import { WebSearchService, type WebSearchResult } from './web-search.service'
+import { formatGraphContext, GraphBuildService, type GraphChatHit } from '../pipeline/graph-build.service'
+import { accessFromUser } from '../document/document-access'
 import { dbRowsToMessages } from './chat-memory.util'
 import type { AuthUser } from '../auth/auth-user.interface'
 import type { ChatSource } from './chat.types'
 import type { ChatStreamDto } from './dto/chat-stream.dto'
 import type { ChunkHit } from '../pipeline/types/pipeline.types'
-
-/* ---------------------------------- 图谱相关 ---------------------------------- */
-import { formatGraphContext, GraphBuildService, type GraphChatHit } from '../pipeline/graph-build.service'
-import { accessFromUser } from '../document/document-access'
+import type { ChatEvalHit, ChatEvalSnapshot } from './eval/eval.types'
+import { CallbackHandler } from '@langfuse/langchain'
+import { isLangfuseEnabled } from '../observability/langfuse'
 
 /** 引用摘录截断长度（字符） */
 const EXCERPT_LEN = 200
+
+/** 评测记下本轮真实工具调用。线上 streamChat 不传。 */
+type AgentEvalTrace = {
+  retrieves: GradedRetrieve[]
+  graphUsed: boolean
+  webSnippets: string[]
+}
 
 type KhUIMessage = UIMessage<
   unknown,
@@ -49,10 +58,10 @@ type KhUIMessage = UIMessage<
       intent: ChatRoutePlan['intent']
       label: string
       query: string
-      graphQueries: string[] // 图谱用的短实体名，如 发票 |报销 | 差旅；整句不能拿去对图
-      allowRetrieve: boolean // kb / kb_then_web 才挂 retrieve_knowledge
-      allowGraph: boolean // 与 allowRetrieve 相同：要查知识库的轮次才查图谱
-      allowWeb: boolean // web / kb_then_web 才挂 web_search
+      graphQueries: string[]
+      allowRetrieve: boolean
+      allowGraph: boolean
+      allowWeb: boolean
     }
     /** 检索切题评估卡 */
     eval: RetrieveEval
@@ -95,18 +104,15 @@ export class AiStreamService {
     this.llm = new ChatOpenAI({
       apiKey,
       model: modelName,
-      // 思考模式低温易陷入「等等…最终回应…」死循环，思考溢出到 content；Qwen 官方建议 0.6 / 0.95
-      temperature: enableThinking ? 0.6 : 0.2,
-      topP: enableThinking ? 0.95 : undefined,
+      temperature: 0.2,
       timeout: Number(config.get('AI_CHAT_TIMEOUT_MS', 60000)),
       maxRetries: 0,
       useResponsesApi: false,
       streamUsage: false,
       configuration: { baseURL },
-      // TIPS: 并行调用工具，提高响应速度
       modelKwargs: {
         ...(enableThinking ? { enable_thinking: true } : {}),
-        parallel_tool_calls: true, // 并行调用工具
+        parallel_tool_calls: true,
       },
     })
     // 摘要/分类不要开思考，结构化输出更容易稳
@@ -123,13 +129,6 @@ export class AiStreamService {
 
   /**
    * 按本轮意图挂工具。知识库与图谱都是 Agent tool，首次应并行调用；改写/再检索由循环调度。
-   * @param user 用户
-   * @param topK 知识库检索条数
-   * @param persistSources 持久化源,主要用于具体命中后的溯源  
-   * @param writer 写入器,用于写入UIMessage
-   * @param plan 意图路由,用于确定本轮意图
-   * @param question 用户问题,用于确定本轮意图
-   * @returns Agent
    */
   private createTurnAgent(
     user: AuthUser,
@@ -138,20 +137,20 @@ export class AiStreamService {
     writer: UIMessageStreamWriter<KhUIMessage>,
     plan: ChatRoutePlan,
     question: string,
+    trace?: AgentEvalTrace,
   ) {
     if (!this.llm || !this.compactLlm) return undefined
-    const retrieval = this.retrieval // 检索服务
-    const queryRewrite = this.queryRewrite // 检索改写服务
-    const search = this.webSearch // 联网搜索服务
-    const logger = this.logger // 日志服务
+    const retrieval = this.retrieval
+    const queryRewrite = this.queryRewrite
+    const search = this.webSearch
     const graph = this.graph
-    const tools: StructuredToolInterface[] = [] // 工具列表
-    let retrieveCount = 0 // 检索次数
-    let lastRetrieve: Awaited<ReturnType<typeof retrieveAndGrade>> | undefined // 上次检索结果
-    // 如果允许检索，则添加检索工具
+    const logger = this.logger
+    const tools: StructuredToolInterface[] = []
+    let retrieveCount = 0
+    let lastRetrieve: Awaited<ReturnType<typeof retrieveAndGrade>> | undefined
+
     if (plan.allowRetrieve) {
       tools.push(
-        // 混合检索工具:
         tool(
           async (input: { query: string; topK?: number }) => {
             if (retrieveCount >= 2) {
@@ -168,12 +167,13 @@ export class AiStreamService {
               query: input.query,
               topK: input.topK ?? topK,
               user,
-              retrieval, // 透传检索服务
-              rewrite: queryRewrite, // 透传检索改写服务
-              retried: retrieveCount > 1, // 基于检索次数判断是否重试
-              previousQuery: lastRetrieve?.usedQuery, // 透传上次检索词
+              retrieval,
+              rewrite: queryRewrite,
+              retried: retrieveCount > 1,
+              previousQuery: lastRetrieve?.usedQuery,
             })
-            lastRetrieve = result // 更新上次检索结果
+            lastRetrieve = result
+            trace?.retrieves.push(result)
             writer.write({ type: 'data-eval', data: result.eval })
             if (result.eval.reason === 'error') {
               logger.warn(`RAG 检索失败：${result.eval.text}`)
@@ -196,7 +196,6 @@ export class AiStreamService {
           {
             name: 'retrieve_knowledge',
             description:
-              // '检索企业知识库一次（仅当前用户可见文档）并评估是否切题。不会自动再查。eval.ok 为 false 时先 rewrite_query，再用新词再调本工具。本轮最多两次。',
               '检索企业知识库一次（仅当前用户可见文档）并评估是否切题。不会自动再查。首次必须与 retrieve_graph 在同一次并行调用。eval.ok 为 false 时先 rewrite_query，再用新词再调本工具。本轮最多两次。',
             schema: z.object({
               query: z.string().min(1).describe('适合检索的关键词或短句'),
@@ -205,15 +204,12 @@ export class AiStreamService {
           },
         ),
       )
-      // 改写检索词工具:
       tools.push(
         tool(
           async (input: { focus?: string }) => {
-            // 如果上次检索结果为空，则返回错误
             if (!lastRetrieve) {
               return { error: '请先调用 retrieve_knowledge' }
             }
-            // 如果上次检索结果为切题，则返回错误
             if (lastRetrieve.eval.ok) {
               return {
                 error: '当前资料已切题，无需改写',
@@ -224,12 +220,11 @@ export class AiStreamService {
               type: 'data-status',
               data: { stage: 'rewrite', text: '正在改写检索词…' },
             })
-            // 改写检索词(混合检索切题评估后的 改写检索词)
             const retryQuery = await queryRewrite.rewriteAfterRetrieve(
               question,
-              lastRetrieve.usedQuery, // 上次检索词
-              lastRetrieve.grade, // 上次检索切题评估
-              lastRetrieve.rawHits, // 上次检索结果
+              lastRetrieve.usedQuery,
+              lastRetrieve.grade,
+              lastRetrieve.rawHits,
             )
             if (!retryQuery) {
               return {
@@ -257,7 +252,6 @@ export class AiStreamService {
       )
     }
 
-    // 如果允许图谱，则添加图谱工具
     if (plan.allowGraph) {
       tools.push(
         tool(
@@ -265,6 +259,7 @@ export class AiStreamService {
             const keywords = [...plan.graphQueries, ...(input.query.trim() ? [input.query.trim()] : [])]
             const hit = await graph.retrieveForChat(keywords, 8, accessFromUser(user))
             writer.write({ type: 'data-graph', data: hit })
+            if (trace) trace.graphUsed = true
             return {
               query: hit.query,
               entities: hit.entities,
@@ -285,28 +280,33 @@ export class AiStreamService {
         ),
       )
     }
-    // 如果允许联网，则添加联网工具
+
     if (plan.allowWeb) {
       tools.push(
-        tool(async (input: { query: string; count?: number }) => search.search(input.query, input.count ?? 5), {
-          name: 'web_search',
-          description:
-            '联网搜索公开信息（Bocha）。仅在知识库循环结束后仍 insufficient，或本轮只需公开时效信息时调用。不要用网页替代已切题的知识库资料。',
-          schema: z.object({
-            query: z.string().min(1).describe('搜索关键词'),
-            count: z.number().int().min(1).max(10).optional().describe('条数，默认 5'),
-          }),
-        }),
+        tool(
+          async (input: { query: string; count?: number }) => {
+            const web = await search.search(input.query, input.count ?? 5)
+            if (trace) trace.webSnippets.push(formatWebSnippet(web))
+            return web
+          },
+          {
+            name: 'web_search',
+            description:
+              '联网搜索公开信息（Bocha）。仅在知识库循环结束后仍 insufficient，或本轮只需公开时效信息时调用。不要用网页替代已切题的知识库资料。',
+            schema: z.object({
+              query: z.string().min(1).describe('搜索关键词'),
+              count: z.number().int().min(1).max(10).optional().describe('条数，默认 5'),
+            }),
+          },
+        ),
       )
     }
-    // 创建 Agent，挂载工具、系统提示词、中间件
+
     return createAgent({
-      // 闲聊 / 个人偏好不需要推理，关掉思考，省时也避免思考泄漏到正文
-      model: plan.intent === 'chitchat' || plan.intent === 'profile' ? this.compactLlm : this.llm,
-      tools, // 挂载不同的 tools 列表
+      model: this.llm,
+      tools,
       systemPrompt: systemForPlan(plan),
       middleware: [
-        // 摘要/分类不要开思考，结构化输出更容易稳
         summarizationMiddleware({
           model: this.compactLlm,
           trigger: { messages: 12 },
@@ -314,26 +314,92 @@ export class AiStreamService {
           summaryPrompt:
             '用中文简洁总结对话：话题、已确认结论、待办。不要写入知识库条文。\n\n待摘要的对话：\n{messages}\n\n摘要：',
         }),
-        // TODO: 限制模型调用次数，防止模型无限循环, 限制模型调用工具的次数?
         modelCallLimitMiddleware({ runLimit: 8, exitBehavior: 'end' }),
       ],
     })
+  }
+
+  /**
+   * TIPS: 为了跑 experiment 评测，单独跑一轮 Agent
+   * 与 streamChat 共用同一个 Agent（工具由模型决定）。
+   * 只取最终回答和工具痕迹，不建会话、不写短期/长期记忆。
+   */
+  async runForEval(question: string, topK: number, user: AuthUser): Promise<ChatEvalSnapshot> {
+    const trimmed = question.trim()
+    const [plan, memHits] = await Promise.all([
+      this.queryRewrite.classify(trimmed, []),
+      this.longMemory.search(user.userId, undefined, trimmed),
+    ])
+    const trace: AgentEvalTrace = {
+      retrieves: [],
+      graphUsed: false,
+      webSnippets: [],
+    }
+    const base = {
+      question: trimmed,
+      intent: plan.intent,
+      allowRetrieve: plan.allowRetrieve,
+      allowGraph: plan.allowGraph,
+      allowWeb: plan.allowWeb,
+      graphQueries: plan.graphQueries,
+    }
+    const agent = this.createTurnAgent(user, topK, [], silentWriter(), plan, trimmed, trace)
+    if (!agent) {
+      return {
+        ...base,
+        answer: '未配置 LLM Key，无法生成回答',
+        retrieveCount: 0,
+        rewritten: false,
+        graphUsed: false,
+        webUsed: false,
+        rawHits: [],
+        gradedHits: [],
+        webSnippet: '',
+      }
+    }
+
+    const memoryMsg = this.longMemory.buildSystemMessage(memHits)
+    const langfuseHandler = isLangfuseEnabled()
+      ? new CallbackHandler({
+          userId: user.userId,
+          tags: ['agentic-rag', 'eval', plan.intent],
+        })
+      : undefined
+    const result = await agent.invoke(
+      {
+        messages: [...(memoryMsg ? [memoryMsg] : []), new HumanMessage(trimmed)],
+      },
+      langfuseHandler ? { callbacks: [langfuseHandler] } : undefined,
+    )
+    const answer = lastAssistantText(result.messages as BaseMessage[]) || '未能生成回答。'
+    const last = trace.retrieves.at(-1)
+    return {
+      ...base,
+      answer,
+      retrieveCount: trace.retrieves.length,
+      rewritten: Boolean(last?.eval.retried),
+      retryQuery: last?.eval.retryQuery,
+      retrieveEval: last?.eval,
+      graphUsed: trace.graphUsed,
+      webUsed: trace.webSnippets.length > 0,
+      rawHits: (last?.rawHits ?? []).map(toEvalHit),
+      gradedHits: trace.retrieves.flatMap((item) => item.hits).map(toEvalHit),
+      webSnippet: trace.webSnippets.join('\n\n'),
+    }
   }
 
   async streamChat(dto: ChatStreamDto, user: AuthUser, res: Response) {
     const question = lastUserText(dto.messages)
     const topK = dto.topK ?? 5
     let persistSessionId = dto.sessionId
-    const persistSources: ChatSource[] = []
+    let persistSources: ChatSource[] = []
     let persistHistory: BaseMessage[] = []
 
     // SDK 只提供 UI Message 协议；会话、RAG、data-* 和 Agent 流要在 execute 里自己编排
     const stream = createUIMessageStream<KhUIMessage>({
       execute: async ({ writer }) => {
-        // 开始流式响应
         writer.write({ type: 'start' })
 
-        // 如果用户问题为空，则提示请输入问题，并结束流式响应
         if (!question) {
           writer.write({ type: 'text-start', id: 'empty' })
           writer.write({
@@ -346,22 +412,17 @@ export class AiStreamService {
           return
         }
 
-        // 创建|更新 session 会话 (创建 session 或更新 session 标题)
         const session = dto.sessionId
           ? await this.sessions.touchTitle(user.userId, dto.sessionId, question)
           : await this.sessions.create(user.userId, {
               title: titleFromQuestion(question),
             })
-
-        // 获取 session会话 ID
         persistSessionId = session.id
         writer.write({
           type: 'data-session',
           data: { sessionId: session.id },
         })
 
-        // 根据 session会话 ID 加载短期记忆，用于问题重写和知识库检索
-        // 短期记忆: 只保留 human/ai message，即 human/ai message
         const history = await this.loadWorkingHistory(user.userId, session.id)
         persistHistory = history
 
@@ -369,7 +430,7 @@ export class AiStreamService {
           type: 'data-status',
           data: { stage: 'intent', text: '正在识别意图…' },
         })
-        // 路由在 Agent 之前完成：工具列表按 plan 挂载，前端立刻能画意图卡
+        const memHitsP = this.longMemory.search(user.userId, session.id, question)
         const plan = await this.queryRewrite.classify(question, history)
         writer.write({
           type: 'data-intent',
@@ -378,28 +439,14 @@ export class AiStreamService {
             label: plan.label,
             query: plan.query,
             graphQueries: plan.graphQueries,
-            allowGraph: plan.allowGraph,
             allowRetrieve: plan.allowRetrieve,
+            allowGraph: plan.allowGraph,
             allowWeb: plan.allowWeb,
           },
         })
 
-        // 加载长期记忆,用于后续的 Agent 循环
-        const memHitsP = this.longMemory.search(user.userId, session.id, question)
         const memHits = await memHitsP
 
-        // 处理长期记忆为 systemMessage(不同于短期记忆)，用于 Agent 循环的系统提示词
-        const memoryMsg = this.longMemory.buildSystemMessage(memHits)
-
-        // TODO: 这里不需要了
-        // const humanParts = [
-        //   plan.allowRetrieve ? `建议检索词（可按问题改写后再检索）：${plan.query}` : '',
-        //   `用户问题：${question}`,
-        // ].filter(Boolean)
-        // const human = humanParts.join('\n\n')
-
-        // 创建 Agent，挂载不同的工具(根据意图识别的结果来挂载)、系统提示词、中间件
-        // const agent = this.createTurnAgent(user, topK, persistSources, writer, plan, human)
         const agent = this.createTurnAgent(user, topK, persistSources, writer, plan, question)
         if (!agent) {
           writer.write({
@@ -410,19 +457,26 @@ export class AiStreamService {
           return
         }
 
-        // 流式调用 Agent，循环作答
+        const memoryMsg = this.longMemory.buildSystemMessage(memHits)
+        const langfuseHandler = isLangfuseEnabled()
+          ? new CallbackHandler({
+              userId: user.userId,
+              sessionId: session.id,
+              tags: ['agentic-rag', plan.intent],
+            })
+          : undefined
         const langchainStream = await agent.stream(
           {
-            // 长期记忆+短期记忆+用户问题
             messages: [...(memoryMsg ? [memoryMsg] : []), ...history, new HumanMessage(question)],
           },
-          // 只用 messages：tool_call 分片和 ToolMessage 已足够生成 tool-* 事件。
-          // 再加 'tools' 时同一 toolCallId 会在下一步被 ToolMessage 再发一次 tool-input-start，前端出现重复卡片
-          { streamMode: ['messages'] },
+          // messages：模型 token/思考；tools：retrieve / web_search，给适配包转成 tool-* 事件
+          {
+            streamMode: ['messages', 'tools'],
+            ...(langfuseHandler ? { callbacks: [langfuseHandler] } : {}),
+          },
         )
 
         writer.merge(
-          // 将 LangChain 流转换为 UIMessage 流，并合并到 writer 中
           toUIMessageStream(mapReasoningStream(langchainStream) as never, {
             // 外层 execute 已写 start，流结束由 createUIMessageStream 收口，避免重复
             sendStart: false,
@@ -435,12 +489,11 @@ export class AiStreamService {
       },
       onFinish: async ({ responseMessage }) => {
         const parts = responseMessage?.parts ?? []
-        const answer = stripLeakedThink(
-          parts
-            .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-            .map((p) => p.text)
-            .join(''),
-        )
+        const answer = parts
+          .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+          .map((p) => p.text)
+          .join('')
+          .trim()
         const used = new Set([...answer.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))
         const sources = used.size ? persistSources.filter((s) => used.has(s.index)) : []
         if (!question || !persistSessionId) return
@@ -473,7 +526,6 @@ export class AiStreamService {
 }
 
 /**
- *   思考要靠 mapReasoningStream：百炼把思考放在 reasoning_content，它先改成适配器认的格式。
  * 百炼兼容口把思考放在 reasoning_content；适配包只认
  * additional_kwargs.reasoning.summary，这里转一下。
  */
@@ -519,15 +571,59 @@ function lastUserText(messages: ChatStreamDto['messages'] | undefined): string {
   return ''
 }
 
-/** 思考溢出到 content 时正文形如「…思考…</think>回答」，落库和写记忆只留 </think> 之后 */
-function stripLeakedThink(text: string) {
-  const end = text.lastIndexOf('</think>')
-  return (end >= 0 ? text.slice(end + '</think>'.length) : text).trim()
-}
-
 function titleFromQuestion(question: string) {
   const text = question.replace(/\s+/g, ' ').trim()
   return text.length > 30 ? `${text.slice(0, 30)}…` : text
+}
+
+function silentWriter(): UIMessageStreamWriter<KhUIMessage> {
+  return {
+    write() {
+      return undefined
+    },
+    merge() {
+      return undefined
+    },
+  } as unknown as UIMessageStreamWriter<KhUIMessage>
+}
+
+function formatWebSnippet(web: WebSearchResult): string {
+  if (web.error) return web.error
+  if (!web.items.length) return '无结果。'
+  return web.items.map((hit) => `${hit.title}\n${hit.url}\n${hit.snippet}`).join('\n\n')
+}
+
+function toEvalHit(hit: ChunkHit): ChatEvalHit {
+  const text = hit.content.replace(/\s+/g, ' ').trim()
+  return {
+    documentId: hit.documentId,
+    documentTitle: hit.documentTitle,
+    heading: hit.heading,
+    score: hit.score,
+    excerpt: text.length > 400 ? `${text.slice(0, 400)}...` : text,
+  }
+}
+
+function lastAssistantText(messages: BaseMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (message.type !== 'ai') continue
+    const text = messageText(message.content).trim()
+    if (text) return text
+  }
+  return ''
+}
+
+function messageText(content: BaseMessage['content']): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part
+      if (part.type === 'text') return part.text
+      return ''
+    })
+    .join('')
 }
 
 function excerpt(content: string) {
@@ -536,7 +632,7 @@ function excerpt(content: string) {
   return `${text.slice(0, EXCERPT_LEN)}...`
 }
 
-/** Agent 循环：检索 → 评估 → 不足则改写再检索 → 仍不足才联网 → 作答。 */
+/** Agent 循环：知识库与图谱作为并列 tool，同一步并行调用；评估不足则改写再检索；仍不足才联网。 */
 function systemForPlan(plan: ChatRoutePlan) {
   let prompt =
     '你是企业知识库助手，必须按 Agentic RAG 循环作答，不要跳步。' +
@@ -590,22 +686,22 @@ function systemForPlan(plan: ChatRoutePlan) {
 
 /** 命中写入 citations，并推 data-sources；context 给模型，excerpt 给前端。 */
 function packRetrieveResult(
-  hits: ChunkHit[], // 检索结果
-  query: string, // 检索词
-  persistSources: ChatSource[], // 持久化源
-  writer: UIMessageStreamWriter<KhUIMessage>, // 写入器
-  extra: Record<string, unknown> = {}, // 额外数据
+  hits: ChunkHit[],
+  query: string,
+  persistSources: ChatSource[],
+  writer: UIMessageStreamWriter<KhUIMessage>,
+  extra: Record<string, unknown> = {},
 ) {
-  const offset = persistSources.length // 持久化源的偏移量
+  const offset = persistSources.length
   const sources = hits.map((hit, i) => ({
-    index: offset + i + 1, // 源的索引
-    documentId: hit.documentId, // 文档ID
-    documentTitle: hit.documentTitle, // 文档标题
-    heading: hit.heading, // 文档头部
-    excerpt: excerpt(hit.content), // 文档摘录
-    score: hit.score, // 文档得分
+    index: offset + i + 1,
+    documentId: hit.documentId,
+    documentTitle: hit.documentTitle,
+    heading: hit.heading,
+    excerpt: excerpt(hit.content),
+    score: hit.score,
   }))
-  persistSources.push(...sources) // 持久化源
+  persistSources.push(...sources)
   writer.write({
     type: 'data-sources',
     data: persistSources,

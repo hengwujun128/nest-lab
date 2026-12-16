@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-11-02 17:02:32
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-12-07 11:19:11
+ * @LastEditTime: 2026-12-11 15:11:26
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/ai/chat-query-rewrite.service.ts
  */
@@ -13,8 +13,10 @@ import { HumanMessage, SystemMessage, type BaseMessage } from '@langchain/core/m
 
 import { z } from 'zod'
 import { compactRewriteContext } from './chat-memory.util'
-
 import type { ChunkHit } from '../pipeline/types/pipeline.types'
+
+/** 可观测性 */
+import { withObservation } from '../observability/langfuse'
 
 /**
  * 内部模型（意图 / 评估 / 改写）的 run 带这个 tag，LangGraph 的 messages 流会跳过，
@@ -237,27 +239,37 @@ export class ChatQueryRewriteService {
 
   /** 失败时按 kb 处理，宁可多检索也不漏内部制度。 */
   async classify(question: string, history: BaseMessage[]): Promise<ChatRoutePlan> {
-    const fallback = this.toPlan('kb', question)
-    if (!this.router) return fallback
+    // TIPS: 可观测性: 意图识别
+    return withObservation('intent-classify', async (update) => {
+      const fallback = this.toPlan('kb', question)
+      if (!this.router) {
+        update({ input: question, output: fallback })
+        return fallback
+      }
+      const context = compactRewriteContext(history)
 
-    const context = compactRewriteContext(history)
-    try {
-      // 意图识别只需要传递当前问题和对话历史，不需要传递上下文
-      const result = await this.router.invoke([
-        new SystemMessage(ROUTE_PROMPT),
-        new HumanMessage(context ? `对话：\n${context}\n\n当前问题：${question}` : `当前问题：${question}`),
-      ])
-      // 首次查询改写,消解指代
-      const query = result.standalone_query.trim() || question
-      // 意图识别结果转换为tools: ChatRoutePlan
-      const plan = this.toPlan(result.intent, query)
+      try {
+        // 意图识别只需要传递当前问题和对话历史，不需要传递上下文
+        const result = await this.router.invoke([
+          new SystemMessage(ROUTE_PROMPT),
+          new HumanMessage(context ? `对话：\n${context}\n\n当前问题：${question}` : `当前问题：${question}`),
+        ])
+        // 首次查询改写,消解指代
+        const query = result.standalone_query.trim() || question
+        // 意图识别结果转换为tools: ChatRoutePlan
+        const plan = this.toPlan(result.intent, query)
 
-      this.logger.log(`意图：${plan.intent} query=${plan.query.slice(0, 80)}`)
-      return plan
-    } catch (error) {
-      this.logger.warn(`意图识别失败，按知识库处理：${error instanceof Error ? error.message : error}`)
-      return fallback
-    }
+        this.logger.log(
+          `意图：${plan.intent} query=${plan.query.slice(0, 80)} graph=${plan.graphQueries.join('/') || '-'}`,
+        )
+        update({ input: question, output: plan })
+        return plan
+      } catch (error) {
+        this.logger.warn(`意图识别失败，按知识库处理：${error instanceof Error ? error.message : error}`)
+        update({ input: question, output: fallback, metadata: { error: true } })
+        return fallback
+      }
+    })
   }
 
   /** 给非流式 /ai/chat 用：只关心要不要查知识库 */
@@ -268,27 +280,41 @@ export class ChatQueryRewriteService {
 
   /** 有命中再判切题；空结果不调模型。评估失败时有召回则放行，避免误杀。 */
   async gradeHits(question: string, hits: ChunkHit[]): Promise<HitGrade> {
-    // 没有检索结果
-    if (!hits.length) {
-      return { ok: false, reason: 'empty', text: '未检索到资料' }
-    }
-    // 没有评估模型
-    if (!this.grader) {
-      return { ok: true, reason: 'relevant', text: '有召回（未配置评估模型）' }
-    }
-    try {
-      const result = await this.grader.invoke([
-        new SystemMessage(GRADE_PROMPT),
-        new HumanMessage(`用户问题：${question}\n\n命中资料：\n${summarizeHits(hits)}`),
-      ])
-      const ok = result.relevant
-      const text = result.reason.trim() || (ok ? '资料切题' : '资料不切题')
-      this.logger.log(`检索评估：${ok ? '切题' : '不切题'} ${text.slice(0, 80)}`)
-      return { ok, reason: ok ? 'relevant' : 'irrelevant', text }
-    } catch (error) {
-      this.logger.warn(`检索评估失败，按有召回放行：${error instanceof Error ? error.message : error}`)
-      return { ok: true, reason: 'relevant', text: '评估失败，按有召回处理' }
-    }
+    // TIPS: 可观测性: 检索评估
+    return withObservation('grade-hits', async (update) => {
+      // 没有检索结果
+      if (!hits.length) {
+        const empty: HitGrade = { ok: false, reason: 'empty', text: '未检索到资料' }
+        update({ input: { question, n: 0 }, output: empty })
+        return empty
+      }
+
+      // 没有评估模型
+      if (!this.grader) {
+        const pass = { ok: true, reason: 'relevant', text: '有召回（未配置评估模型）' } as HitGrade
+        update({ input: { question, n: hits.length }, output: pass })
+        return pass
+      }
+
+      try {
+        const result = await this.grader.invoke([
+          new SystemMessage(GRADE_PROMPT),
+          new HumanMessage(`用户问题：${question}\n\n命中资料：\n${summarizeHits(hits)}`),
+        ])
+        const ok = result.relevant
+        const text = result.reason.trim() || (ok ? '资料切题' : '资料不切题')
+        this.logger.log(`检索评估：${ok ? '切题' : '不切题'} ${text.slice(0, 80)}`)
+        const grade: HitGrade = { ok, reason: ok ? 'relevant' : 'irrelevant', text }
+
+        update({ input: { question, n: hits.length }, output: grade })
+        return grade
+      } catch (error) {
+        this.logger.warn(`检索评估失败，按有召回放行：${error instanceof Error ? error.message : error}`)
+        const fallback: HitGrade = { ok: true, reason: 'relevant', text: '评估失败，按有召回处理' }
+        update({ input: { question, n: hits.length }, output: fallback })
+        return fallback
+      }
+    })
   }
 
   /**
@@ -302,27 +328,37 @@ export class ChatQueryRewriteService {
     grade: HitGrade, // 切题评估
     hits: ChunkHit[], // 命中资料
   ): Promise<string> {
-    const fallback = distinctQuery(question, previousQuery)
-    if (!this.retryWriter) return fallback
-
-    try {
-      const hitBlock = hits.length ? `\n上次命中（不切题）：\n${summarizeHits(hits, 3)}` : '\n上次无命中。'
-      // TIPS: 基于用户问题和上次检索词，切题评估进行检索词改写
-      const result = await this.retryWriter.invoke([
-        new SystemMessage(RETRY_REWRITE_PROMPT),
-        new HumanMessage(`用户问题：${question}\n上次检索词：${previousQuery}\n不足原因：${grade.text}${hitBlock}`),
-      ])
-      // TODO:
-      const query = distinctQuery(result.query.trim(), previousQuery)
-      if (query) {
-        this.logger.log(`检索改写：${previousQuery.slice(0, 40)} → ${query.slice(0, 40)}`)
-        return query
+    // TIPS: 可观测性: 检索改写
+    return withObservation('rewrite-query', async (update) => {
+      const fallback = distinctQuery(question, previousQuery)
+      if (!this.retryWriter) {
+        update({ input: previousQuery, output: fallback })
+        return fallback
       }
-      return fallback
-    } catch (error) {
-      this.logger.warn(`检索改写失败，回退原问题：${error instanceof Error ? error.message : error}`)
-      return fallback
-    }
+
+      try {
+        const hitBlock = hits.length ? `\n上次命中（不切题）：\n${summarizeHits(hits, 3)}` : '\n上次无命中。'
+        // TIPS: 基于用户问题和上次检索词，切题评估进行检索词改写
+        const result = await this.retryWriter.invoke([
+          new SystemMessage(RETRY_REWRITE_PROMPT),
+          new HumanMessage(`用户问题：${question}\n上次检索词：${previousQuery}\n不足原因：${grade.text}${hitBlock}`),
+        ])
+
+        // NOTE:
+        const query = distinctQuery(result.query.trim(), previousQuery)
+        if (query) {
+          this.logger.log(`检索改写：${previousQuery.slice(0, 40)} → ${query.slice(0, 40)}`)
+          update({ input: previousQuery, output: query })
+          return query
+        }
+        update({ input: previousQuery, output: fallback })
+        return fallback
+      } catch (error) {
+        this.logger.warn(`检索改写失败，回退原问题：${error instanceof Error ? error.message : error}`)
+        update({ input: previousQuery, output: fallback })
+        return fallback
+      }
+    })
   }
 
   /** 意图 → 工具开关。识别失败时 classify 会落到 kb，避免内部问题漏检。 */
