@@ -392,7 +392,7 @@ export class AiStreamService {
     const question = lastUserText(dto.messages)
     const topK = dto.topK ?? 5
     let persistSessionId = dto.sessionId
-    let persistSources: ChatSource[] = []
+    const persistSources: ChatSource[] = []
     let persistHistory: BaseMessage[] = []
 
     // SDK 只提供 UI Message 协议；会话、RAG、data-* 和 Agent 流要在 execute 里自己编排
@@ -412,6 +412,7 @@ export class AiStreamService {
           return
         }
 
+        // step 1: 更新 or 创建会话，并持久化会话 id
         const session = dto.sessionId
           ? await this.sessions.touchTitle(user.userId, dto.sessionId, question)
           : await this.sessions.create(user.userId, {
@@ -423,6 +424,7 @@ export class AiStreamService {
           data: { sessionId: session.id },
         })
 
+        // step 2: 加载 短期记忆
         const history = await this.loadWorkingHistory(user.userId, session.id)
         persistHistory = history
 
@@ -430,7 +432,8 @@ export class AiStreamService {
           type: 'data-status',
           data: { stage: 'intent', text: '正在识别意图…' },
         })
-        const memHitsP = this.longMemory.search(user.userId, session.id, question)
+
+        // step 3: 识别意图
         const plan = await this.queryRewrite.classify(question, history)
         writer.write({
           type: 'data-intent',
@@ -445,7 +448,11 @@ export class AiStreamService {
           },
         })
 
+        // step 3: 检索长期记忆
+        const memHitsP = this.longMemory.search(user.userId, session.id, question)
         const memHits = await memHitsP
+        // step 5: 构建长期记忆为系统消息，用于提示模型
+        const memoryMsg = this.longMemory.buildSystemMessage(memHits)
 
         const agent = this.createTurnAgent(user, topK, persistSources, writer, plan, question)
         if (!agent) {
@@ -457,7 +464,6 @@ export class AiStreamService {
           return
         }
 
-        const memoryMsg = this.longMemory.buildSystemMessage(memHits)
         const langfuseHandler = isLangfuseEnabled()
           ? new CallbackHandler({
               userId: user.userId,

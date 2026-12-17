@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-09-23 10:15:51
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-11-19 10:28:53
+ * @LastEditTime: 2026-12-16 19:21:36
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/ai/ai.controller.ts
  */
@@ -21,7 +21,7 @@ import { CreateSessionDto, QuerySessionDto, UpdateSessionDto } from './dto/sessi
 import { RequirePermission } from '../auth/decorators/require-permission.decorator'
 import { PermissionCode } from '../common/constants/permissions'
 import { CurrentUser } from '../auth/decorators/current-user.decorator'
-import { AiStreamService } from './ai-stream.service-old'
+import { AiStreamService } from './ai-stream.service'
 
 import type { AuthUser } from '../auth/auth-user.interface'
 

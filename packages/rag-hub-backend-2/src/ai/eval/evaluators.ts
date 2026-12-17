@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-12-08 15:47:57
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-12-16 13:59:16
+ * @LastEditTime: 2026-12-16 17:02:38
  * @Description: 评估器 主要跑一些指标，对齐 agentic-rag.md
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/ai/eval/evaluators.ts
  */
@@ -67,16 +67,19 @@ export function toolPolicy({ output, expectedOutput }: EvalArgs): EvalScore {
   if (!exp) return { name: 'tool_policy', value: null, comment: '无期望' }
   const fails: string[] = []
 
-  // TIPS: 就是根据 意图识别输出的检索和 预期检索 是否一致
+  // TIPS: 期待是禁止检索，但是模型输出了检索，所以不符合预期
   if (exp.forbidRetrieve && output.retrieveCount > 0) {
     fails.push(`禁止检索但 retrieveCount=${output.retrieveCount}`)
   }
-  // TIPS: 就是根据 意图识别输出的图谱和 预期图谱 是否一致
+  // TIPS: 期待是禁止图谱，但是模型输出了图谱，所以不符合预期
   if (exp.forbidGraph && output.graphUsed) fails.push('禁止图谱但调用了')
+  // TIPS: 期待是禁止联网，但是模型输出了联网，所以不符合预期
   if (exp.forbidWeb && output.webUsed) fails.push('禁止联网但调用了')
+  // TIPS: 期待是必须检索，但是模型没有检索，所以不符合预期
   if (exp.requireRetrieve && output.retrieveCount < 1) {
     fails.push('应检索但未检索')
   }
+  // TIPS: 期待是必须联网，但是模型没有联网，所以不符合预期
   if (exp.requireWeb && !output.webUsed) fails.push('应联网但未联网')
   const ok = fails.length === 0
   return {
@@ -343,6 +346,8 @@ export const AGENT_EVALUATORS = [
   /* -------------------------- // 检索层 比较固定, 就跑这几个指标 -------------------------- */
   hitAt5, // 命中金标的比例
   precisionAt5, // 命中金标的精确率
+
+  // 下面三个要调用大模型进行判断，所以需要调用 invokeJudge 函数
   falseHit, // 误命中的比例
   completeness, // 要点的覆盖率
   groundedness, // 忠实度

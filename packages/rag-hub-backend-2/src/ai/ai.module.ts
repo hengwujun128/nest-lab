@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-09-23 10:39:43
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-11-06 14:03:56
+ * @LastEditTime: 2026-12-16 19:19:13
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/ai/ai.module.ts
  */
@@ -11,7 +11,7 @@ import { PipelineModule } from '../pipeline/pipeline.module'
 
 import { AiChatService } from './ai-chat.service'
 import { ChatSessionService } from './chat-session.service'
-import { AiStreamService } from './ai-stream.service-old'
+import { AiStreamService } from './ai-stream.service'
 import { AiController } from './ai.controller'
 
 import { HybridRetrievalService } from './hybrid-retrieval.service'
