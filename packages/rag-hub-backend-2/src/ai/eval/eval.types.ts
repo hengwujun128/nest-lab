@@ -11,6 +11,7 @@ import type { RetrieveEval } from '../agentic-retrieve'
 
 /** 检索命中压缩后给评测用；不要把整段 chunk 送进 experiment 元数据。 */
 export type ChatEvalHit = {
+  chunkId?: string
   documentId: string
   documentTitle: string
   heading: string | null
@@ -41,6 +42,10 @@ export type ChatEvalSnapshot = {
   rawHits: ChatEvalHit[]
   /** 喂给模型的切题 hits → false_hit / groundedness */
   gradedHits: ChatEvalHit[]
+  graphContext?: string
+  rounds?: { query: string; reason: RetrieveEval['reason']; titles: string[] }[]
+  latencyMs?: number
+  executionError?: string
   webSnippet: string
 }
 
@@ -54,9 +59,9 @@ export type GoldenExpected = {
   expectRewrite?: boolean
   /** 库空：必须承认没有且不编造（LLM judge，不是关键词） */
   expectRefusal?: boolean
-  /** 文档标题子串，如「差旅」。空数组 = 不应把任何文档当切题。 */
-  relevantDocTitles?: string[]
-  /** 语义要点，如「张敏」「加签」；由 completeness judge 判覆盖。 */
+  /** 稳定的文件名（不含扩展名），每项代表一份必要文档。空数组 = 不应把任何文档当切题。 */
+  documentKeys?: string[]
+  /** 语义要点，如「部门总监」「加签」；由 completeness judge 判覆盖。 */
   keyPoints?: string[]
   /** 禁用事实，如「王芳」；由 completeness judge 判误含。 */
   mustNotContain?: string[]

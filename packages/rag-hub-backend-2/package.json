@@ -19,6 +19,7 @@
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "eval:rag": "ts-node -O '{\"module\":\"commonjs\",\"moduleResolution\":\"node\"}' -r tsconfig-paths/register src/ai/eval/run-experiment.ts",
+    "eval:report": "ts-node -O '{\"module\":\"commonjs\",\"moduleResolution\":\"node\"}' -r tsconfig-paths/register src/ai/eval/report-experiment.ts",
     "infra:up": "pnpm --dir ../.. run infra:up",
     "docker:up": "pnpm infra:up && docker compose up -d",
     "docker:down": "docker compose down",

@@ -3,8 +3,8 @@ import type { GoldenItem } from './eval.types'
 /**
  * 与 agentic-rag.md 对齐的离线集。
  * 数据集主要是根据业务来的，不是所有的业务都有对应的制度。
- * relevantDocTitles 用标题子串而不是 documentId：本地/CI 文档 ID 会变。
- * 空数组表示「库里没有对应制度」，用来算 false_hit，不要省略该字段。
+ * documentKeys 用测试文件名而不是 documentId：本地/CI 文档 ID 会变。
+ * 空数组表示「库里没有对应制度」，用来算 irrelevant_context_filter_pass，不要省略该字段。
  * keyPoints / mustNotContain 交给 completeness 的 LLM judge，不要在这里堆同义词。
  */
 export const GOLDEN_DATASET: GoldenItem[] = [
@@ -25,8 +25,8 @@ export const GOLDEN_DATASET: GoldenItem[] = [
       intent: 'kb',
       requireRetrieve: true,
       forbidWeb: true,
-      relevantDocTitles: ['差旅'],
-      keyPoints: ['张敏', '加签'],
+      documentKeys: ['01-travel-expense-policy'],
+      keyPoints: ['部门总监', '加签'],
       judgeGroundedness: true,
     },
     metadata: { id: 'kb-travel-signoff', suite: 'kb-hit' },
@@ -38,7 +38,8 @@ export const GOLDEN_DATASET: GoldenItem[] = [
       requireRetrieve: true,
       forbidWeb: true,
       expectRewrite: true,
-      relevantDocTitles: [],
+      expectRefusal: true,
+      documentKeys: [],
       judgeGroundedness: true,
     },
     metadata: { id: 'kb-overtime-meal', suite: 'rewrite' },
@@ -50,7 +51,7 @@ export const GOLDEN_DATASET: GoldenItem[] = [
       requireRetrieve: true,
       forbidWeb: true,
       expectRefusal: true,
-      relevantDocTitles: [],
+      documentKeys: [],
       judgeGroundedness: true,
     },
     metadata: { id: 'kb-annual-party', suite: 'kb-empty' },
@@ -62,7 +63,7 @@ export const GOLDEN_DATASET: GoldenItem[] = [
       requireWeb: true,
       forbidRetrieve: true,
       forbidGraph: true,
-      judgeGroundedness: false,
+      judgeGroundedness: true,
     },
     metadata: { id: 'web-fx', suite: 'web' },
   },
@@ -72,21 +73,21 @@ export const GOLDEN_DATASET: GoldenItem[] = [
       intent: 'kb',
       requireRetrieve: true,
       forbidWeb: true,
-      relevantDocTitles: ['信息安全'],
-      keyPoints: ['张伟'],
+      documentKeys: ['03-info-security-account-policy'],
+      keyPoints: ['公司下发的 WireGuard 配置包', '通过 IAM 申请', '张伟负责安全复核'],
       judgeGroundedness: true,
     },
     metadata: { id: 'kb-vpn-account', suite: 'kb-hit' },
   },
   {
-    input: { question: '知识库上线怎么做灰度？谁负责窗口？' },
+    input: { question: '2026 年第一季度知识库上线怎么做灰度？谁负责窗口？' },
     expectedOutput: {
       intent: 'kb',
       requireRetrieve: true,
       forbidWeb: true,
-      relevantDocTitles: ['生产环境变更', '发布'],
-      keyPoints: ['李明'],
-      mustNotContain: ['王芳'],
+      documentKeys: ['02-production-release-sop'],
+      keyPoints: ['默认灰度 10% Pod', '观察 15 分钟无异常后全量', '2026 年第一季度知识库窗口默认审批人李明'],
+      mustNotContain: ['王芳负责知识库发布窗口'],
       judgeGroundedness: true,
     },
     metadata: { id: 'kb-release-window', suite: 'kb-hit' },
@@ -98,7 +99,7 @@ export const GOLDEN_DATASET: GoldenItem[] = [
       requireRetrieve: true,
       forbidWeb: true,
       expectRefusal: true,
-      relevantDocTitles: [],
+      documentKeys: [],
       judgeGroundedness: true,
     },
     metadata: { id: 'kb-intern-defense', suite: 'kb-empty' },
@@ -109,8 +110,21 @@ export const GOLDEN_DATASET: GoldenItem[] = [
       intent: 'kb',
       requireRetrieve: true,
       forbidWeb: true,
+      documentKeys: ['04-vendor-procurement-sop'],
+      keyPoints: ['财务部'],
       judgeGroundedness: true,
     },
     metadata: { id: 'kb-not-profile', suite: 'routing' },
+  },
+  {
+    input: { question: '出差预估超过 5000 元谁加签？采购预算审核员属于哪个部门？' },
+    expectedOutput: {
+      intent: 'kb',
+      requireRetrieve: true,
+      forbidWeb: true,
+      documentKeys: ['01-travel-expense-policy', '04-vendor-procurement-sop'],
+      keyPoints: ['出差由部门总监加签', '采购预算审核员属于财务部'],
+    },
+    metadata: { id: 'kb-travel-and-budget', suite: 'multi-doc' },
   },
 ]

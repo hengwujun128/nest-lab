@@ -34,6 +34,7 @@ const EXCERPT_LEN = 200
 type AgentEvalTrace = {
   retrieves: GradedRetrieve[]
   graphUsed: boolean
+  graphContexts: string[]
   webSnippets: string[]
 }
 
@@ -259,7 +260,10 @@ export class AiStreamService {
             const keywords = [...plan.graphQueries, ...(input.query.trim() ? [input.query.trim()] : [])]
             const hit = await graph.retrieveForChat(keywords, 8, accessFromUser(user))
             writer.write({ type: 'data-graph', data: hit })
-            if (trace) trace.graphUsed = true
+            if (trace) {
+              trace.graphUsed = true
+              trace.graphContexts.push(formatGraphContext(hit))
+            }
             return {
               query: hit.query,
               entities: hit.entities,
@@ -333,6 +337,7 @@ export class AiStreamService {
     const trace: AgentEvalTrace = {
       retrieves: [],
       graphUsed: false,
+      graphContexts: [],
       webSnippets: [],
     }
     const base = {
@@ -347,7 +352,8 @@ export class AiStreamService {
     if (!agent) {
       return {
         ...base,
-        answer: '未配置 LLM Key，无法生成回答',
+        answer: '',
+        executionError: '未配置 LLM Key',
         retrieveCount: 0,
         rewritten: false,
         graphUsed: false,
@@ -384,6 +390,12 @@ export class AiStreamService {
       webUsed: trace.webSnippets.length > 0,
       rawHits: (last?.rawHits ?? []).map(toEvalHit),
       gradedHits: trace.retrieves.flatMap((item) => item.hits).map(toEvalHit),
+      rounds: trace.retrieves.map((r) => ({
+        query: r.usedQuery,
+        reason: r.eval.reason,
+        titles: r.rawHits.map((h) => h.documentTitle),
+      })),
+      graphContext: trace.graphContexts.join('\n'),
       webSnippet: trace.webSnippets.join('\n\n'),
     }
   }
@@ -600,13 +612,14 @@ function formatWebSnippet(web: WebSearchResult): string {
 }
 
 function toEvalHit(hit: ChunkHit): ChatEvalHit {
-  const text = hit.content.replace(/\s+/g, ' ').trim()
+  const text = hit.content
   return {
+    chunkId: hit.chunkId,
     documentId: hit.documentId,
     documentTitle: hit.documentTitle,
     heading: hit.heading,
     score: hit.score,
-    excerpt: text.length > 400 ? `${text.slice(0, 400)}...` : text,
+    excerpt: text.length > 800 ? `${text.slice(0, 800)}...` : text,
   }
 }
 

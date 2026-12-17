@@ -15,7 +15,9 @@ import { RoleCode } from '../../common/constants/roles'
 import { isLangfuseEnabled, startLangfuseTracing, shutdownLangfuseTracing } from '../../observability/langfuse'
 import type { AuthUser } from '../../auth/auth-user.interface'
 import { GOLDEN_DATASET } from './golden-dataset'
-import { AGENT_EVALUATORS } from './evaluators'
+import type { ChatEvalSnapshot } from './eval.types'
+import { printSummary } from './summary'
+import { evaluate } from './evaluators'
 
 const logger = new Logger('EvalRag')
 
@@ -31,75 +33,107 @@ function evalUser(): AuthUser {
 }
 
 async function main() {
+  // 仅评测进程可覆盖单次模型超时，默认沿用服务配置。
+  if (process.env.EVAL_CHAT_TIMEOUT_MS) process.env.AI_CHAT_TIMEOUT_MS = process.env.EVAL_CHAT_TIMEOUT_MS
+  // 仅影响当前进程，避免外部追踪服务不可用时阻塞本地回归。
+  if (process.env.EVAL_LOCAL === '1') {
+    process.env.LANGFUSE_PUBLIC_KEY = ''
+    process.env.LANGFUSE_SECRET_KEY = ''
+  }
   startLangfuseTracing()
   const app = await NestFactory.createApplicationContext(AppModule, {
     logger: ['error', 'warn', 'log'],
   })
   const stream = app.get(AiStreamService)
-  const filter = process.env.EVAL_FILTER
-  /**
-   * 过滤条件
-   * 1. 如果 EVAL_FILTER 为空，则不进行过滤
-   * 2. 如果 EVAL_FILTER 为 id，则只评测该 id 的题目
-   * 3. 如果 EVAL_FILTER 为 suite，则只评测该 suite 的题目
-   * 4. 如果 EVAL_FILTER 为 id 和 suite，则只评测该 id 和 suite 的题目
-   * 5. 如果 EVAL_FILTER 为 id 或 suite，则评测该 id 或 suite 的题目
-   */
-  const data = filter
-    ? GOLDEN_DATASET.filter((item) => item.metadata.id === filter || item.metadata.suite === filter)
-    : GOLDEN_DATASET
+  const filters = process.env.EVAL_FILTER?.split(',')
+    .map((v) => v.trim())
+    .filter(Boolean)
+  const data = GOLDEN_DATASET.filter(
+    ({ metadata: m }) => !filters?.length || filters.includes(m.id) || filters.includes(m.suite),
+  )
   const user = evalUser()
-
-  const task = async (item: (typeof GOLDEN_DATASET)[number]) => {
-    const question = item.input.question
-    logger.log(`评测：${item.metadata.id} ${question}`)
-    // NOTE: 走线上同一个 Agent；runForEval 不落会话和记忆
-    return stream.runForEval(question, 5, user)
-  }
-
-  // langfuse 模式评测
-  if (isLangfuseEnabled()) {
-    const langfuse = new LangfuseClient({ timeout: 15 })
-    const result = await langfuse.experiment.run({
-      name: 'agentic-rag', // 实验名称
-      description: '流式 Agent：意图/工具/检索 Hit·Precision/拒答/忠实度',
-      data, // 实验数据
-      task, // 实验任务
-      evaluators: AGENT_EVALUATORS, // 实验评估器
-      maxConcurrency: Number(process.env.EVAL_CONCURRENCY ?? 1), // 最大并发数
-      metadata: {
-        model: process.env.MODEL_NAME || process.env.LLM_MODEL || '', // 模型名称
-      },
-    })
-    console.log(await result.format()) // 打印实验结果
-    await langfuse.flush() // 刷新实验数据
-  }
-  // 本地模式评测
-  else {
-    logger.warn('未配置 LANGFUSE_*，只在终端打印分数')
-    for (const item of data) {
-      const output = await task(item)
-      const scores = await Promise.all(
-        AGENT_EVALUATORS.map((fn) =>
-          fn({
-            input: item.input,
-            output,
-            expectedOutput: item.expectedOutput,
-          }),
-        ),
-      )
-      console.log(`\n[${item.metadata.id}] intent=${output.intent} answer=${output.answer.slice(0, 80)}`)
-      for (const s of scores.flat()) {
-        console.log(`  ${s.name}=${s.value}  ${s.comment ?? ''}`)
+  const records = new Map<string, Awaited<ReturnType<typeof evaluate>>>()
+  const task = async ({ input, metadata }: (typeof data)[number]): Promise<ChatEvalSnapshot> => {
+    const start = Date.now()
+    logger.log('评测 ' + metadata.id)
+    try {
+      const out = await stream.runForEval(input.question, 5, user)
+      if (!out.answer.trim() || out.answer === '未能生成回答。') out.executionError ||= '无有效回答'
+      return { ...out, latencyMs: Date.now() - start }
+    } catch (e) {
+      const executionError = e instanceof Error ? e.message.slice(0, 250) : '执行失败'
+      logger.error(metadata.id + ' ' + executionError)
+      return {
+        question: input.question,
+        answer: '',
+        executionError,
+        latencyMs: Date.now() - start,
+        intent: 'kb',
+        allowGraph: false,
+        allowRetrieve: false,
+        allowWeb: false,
+        graphQueries: [],
+        graphUsed: false,
+        webUsed: false,
+        retrieveCount: 0,
+        rewritten: false,
+        rawHits: [],
+        gradedHits: [],
+        webSnippet: '',
       }
     }
   }
-
-  await shutdownLangfuseTracing()
-  await app.close()
+  const evaluator = async (args: Parameters<typeof evaluate>[0]) => {
+    const scores = await evaluate(args)
+    records.set(args.input.question, scores)
+    console.log(
+      'EVAL_ITEM',
+      args.input.question,
+      JSON.stringify(scores.map((s) => [s.name, s.value, s.value < 1 ? s.comment : ''])),
+    )
+    return scores
+  }
+  const client = isLangfuseEnabled() ? new LangfuseClient({ timeout: 60 }) : undefined
+  try {
+    if (!data.length) throw new Error('EVAL_FILTER 未匹配题目')
+    if (client) {
+      const result = await client.experiment.run({
+        name: 'agentic-rag',
+        description: 'v2 文档检索、事实依据、端到端成功率',
+        data,
+        task,
+        evaluators: [evaluator],
+        maxConcurrency: Number(process.env.EVAL_CONCURRENCY ?? 1),
+        metadata: {
+          rubric: 'v2',
+          planned: data.length,
+          chatTimeoutMs: Number(process.env.AI_CHAT_TIMEOUT_MS ?? 60000),
+          model: process.env.MODEL_NAME || process.env.LLM_MODEL || 'qwen-plus',
+          judge: process.env.EVAL_JUDGE_MODEL || process.env.MODEL_NAME || process.env.LLM_MODEL || 'qwen-plus',
+        },
+      })
+      console.log('EXPERIMENT', result.experimentId, result.experimentUrl)
+    } else {
+      const pending = data.values()
+      const worker = async () => {
+        for (const item of pending) await evaluator({ ...item, output: await task(item) })
+      }
+      await Promise.all(
+        Array.from({ length: Math.min(data.length, Math.max(1, Number(process.env.EVAL_CONCURRENCY) || 1)) }, worker),
+      )
+    }
+    printSummary([...records.values()], data.length)
+    for (const d of data) if (!records.has(d.input.question)) logger.error('缺失条目 ' + d.metadata.id)
+  } finally {
+    try {
+      await client?.flush()
+    } finally {
+      await shutdownLangfuseTracing()
+      await app.close()
+    }
+  }
 }
-
 main().catch((error) => {
   console.error(error)
-  process.exit(1)
+  process.exitCode = 1
 })

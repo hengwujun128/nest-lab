@@ -146,3 +146,32 @@
 3. 加班餐补怎么报、标准是多少？（不切题 → 改写）
 4. 公司年会抽奖规则是什么？（库空，不编）
 5. 今天人民币兑美元汇率（联网）
+
+## 自动评测 v2
+
+在本包目录执行。先导入测试制度并确保检索服务可用。评测使用管理员身份跑独立单轮问题，不能据此推断普通员工的权限隔离或多轮对话质量。
+
+```sh
+pnpm run eval:rag
+EVAL_LOCAL=1 pnpm run eval:rag
+EVAL_LOCAL=1 EVAL_CHAT_TIMEOUT_MS=180000 EVAL_FILTER=kb-intern-defense,kb-travel-and-budget pnpm run eval:rag
+EVAL_FILTER=kb-hit pnpm run eval:rag
+EVAL_FILTER=kb-travel-and-budget pnpm run eval:rag
+pnpm run eval:report <experimentId>
+pnpm exec jest --runInBand src/ai/eval
+```
+
+所有命令都在本地运行。EVAL_LOCAL=1 关闭本次 Langfuse 上报，仍调用已配置的模型与检索服务。EVAL_FILTER 支持用逗号分隔题号或分组。EVAL_CHAT_TIMEOUT_MS 仅覆盖评测进程的单次聊天调用超时，不改变服务配置。
+
+配置 Langfuse 后，终端输出 EXPERIMENT、实验 ID 和链接。没有配置时只在本机打印分数。评审仍需模型服务，EVAL_JUDGE_MODEL 选择评审模型，EVAL_JUDGE_TIMEOUT_MS 默认 60000。报告命令读取近 30 天的数据，较早的实验可在 ID 后传起始日期。云端同步可能延迟，先核对计划题数和实际评分数。
+
+### 如何读报告
+
+- 先看 task_success。分母为本次筛选后的全部计划题数。每题必须执行和评审成功、意图与工具策略正确、回答正确、相关性至少 0.8。相关性分为 0、0.5 和 1。按题型再要求改写、拒答、无关资料过滤、完整度至少 0.8、全部事实有依据。缺少必要分数视为未通过。检索排名单独用于定位问题。若整条记录未上传，Langfuse 面板均值可能偏高，报告命令会标记异常。
+- 看 execution_ok 和 judge_ok。执行或评审异常会使脚本以非零状态退出。正常完成但回答不合格记任务失败。诊断分数按适用且获得评分的题目求平均。没评分时先查该题是否适用，再查这两项。
+- 意图和工具看 intent_match、tool_policy。rewrite_loop 检查是否实际用不同的词重查，不代表改写有收益。Output.rounds 记录各次查询、返回标题和筛选结果。
+- 检索使用最后一次检索的前五个片段。documentKeys 是必要文档文件名，忽略大小写和 .pdf 后缀。命中任一目标文档即 hit_at_5=1。precision_at_5 取来自目标文档的片段数除以 5，未填满的槽位计零。它只能反映文档归属，不能证明每个片段都切题。recall_at_5 为找到的不同目标文档数除以必要文档数。mrr_at_5 对首个命中排名取倒数。ndcg_at_5 按二值相关性折损，每份目标文档只有第一次出现贡献增益，重复片段仍占位置。
+- context_doc_recall 看各轮筛选后合计保留了多少目标文档。空金标题看 irrelevant_context_filter_pass，1 表示没有把无关知识库片段交给模型。
+- 生成由一次结构化评审同时给出事实、要点和结论。answer_correctness 看最终答案是否正确，answer_relevancy 看是否正面回应。completeness 按命中要点比例评分，断言禁用事实时归零。context_utilization 是证据已提供的必要要点中被回答覆盖的比例，分母为零时跳过。faithfulness 按每题有依据的事实数除以事实总数，无事实时跳过。groundedness 保留全支持、部分支持、无支持三档，无事实且明确拒答时给 1。refusal_quality 检查资料不足时是否明确拒答且无编造。LLM 评分应定期抽样复核。
+- agent_latency_ms 从开始执行到 Agent 返回，包含工具耗时，不含评审。P95 使用最近秩。报告命令只统计对应 Trace 中已记录的生成调用，定价缺失时不估算成本。它不包含未追踪的模型、搜索、重排和基础设施费用。
+- 本版修正差旅加签人为部门总监，张敏负责报销进度咨询。李明对应 2026 年第一季度知识库发布窗口。新增差旅和采购联合查询。v1 采用标题子串匹配和实际条数分母，跨版本分数不宜直接比较。
