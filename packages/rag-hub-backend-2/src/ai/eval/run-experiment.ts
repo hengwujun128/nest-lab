@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-12-08 15:47:57
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-12-16 18:23:10
+ * @LastEditTime: 2026-12-17 10:05:06
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/ai/eval/run-experiment.ts
  */
@@ -59,14 +59,14 @@ async function main() {
 
   // langfuse 模式评测
   if (isLangfuseEnabled()) {
-    const langfuse = new LangfuseClient()
+    const langfuse = new LangfuseClient({ timeout: 15 })
     const result = await langfuse.experiment.run({
       name: 'agentic-rag', // 实验名称
       description: '流式 Agent：意图/工具/检索 Hit·Precision/拒答/忠实度',
       data, // 实验数据
       task, // 实验任务
       evaluators: AGENT_EVALUATORS, // 实验评估器
-      maxConcurrency: Number(process.env.EVAL_CONCURRENCY ?? 2), // 最大并发数
+      maxConcurrency: Number(process.env.EVAL_CONCURRENCY ?? 1), // 最大并发数
       metadata: {
         model: process.env.MODEL_NAME || process.env.LLM_MODEL || '', // 模型名称
       },
