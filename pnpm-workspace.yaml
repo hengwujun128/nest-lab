@@ -76,3 +76,4 @@ catalog:
   '@opentelemetry/sdk-node': ^0.302.0
   '@langfuse/tracing': ^6.2.0
   '@langfuse/langchain': ^6.2.0
+  jszip: ^3.10.2

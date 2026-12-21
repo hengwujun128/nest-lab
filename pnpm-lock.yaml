@@ -144,6 +144,9 @@ catalogs:
     js-tiktoken:
       specifier: ^1.0.21
       version: 1.0.21
+    jszip:
+      specifier: ^3.10.2
+      version: 3.10.2
     langchain:
       specifier: ^1.5.16
       version: 1.5.16
@@ -599,7 +602,7 @@ importers:
         specifier: 'catalog:'
         version: 1.0.21
       jszip:
-        specifier: ^3.10.1
+        specifier: 'catalog:'
         version: 3.10.2
       langchain:
         specifier: 'catalog:'
