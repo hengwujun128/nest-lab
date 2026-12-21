@@ -103,7 +103,7 @@ export class MineruParser {
             is_ocr: isImageExtension(extension), // 是否开启 OCR 识别
           },
         ],
-        model_version: this.config.get<string>('MINERU_MODEL_VERSION', 'vlm'),
+        model_version: this.config.get<string>('MINERU_MODEL_VERSION', 'pipeline'),
         enable_formula: this.boolConfig('MINERU_ENABLE_FORMULA', true),
         enable_table: this.boolConfig('MINERU_ENABLE_TABLE', true),
         language: this.config.get<string>('MINERU_LANGUAGE', 'ch'),
