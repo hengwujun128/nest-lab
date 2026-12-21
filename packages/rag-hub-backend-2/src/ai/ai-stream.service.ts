@@ -746,8 +746,10 @@ function packRetrieveResult(
       .map((hit, i) => {
         const src = sources[i]
         const heading = hit.heading ? ` / ${hit.heading}` : ''
-        const snippet = hit.content.length > 800 ? `${hit.content.slice(0, 800)}...` : hit.content
-        return `[${src.index}] ${hit.documentTitle}${heading}\n${snippet}`
+
+        // const snippet = hit.content.length > 800 ? `${hit.content.slice(0, 800)}...` : hit.content
+        // TIPS: 不截取内容了，直接返回原始内容
+        return `[${src.index}] ${hit.documentTitle}${heading}\n${hit.content}`
       })
       .join('\n\n'),
     ...extra,

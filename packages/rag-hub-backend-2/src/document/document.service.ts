@@ -473,7 +473,7 @@ export class DocumentService {
     return { id, deleted: true }
   }
 
-  /** 上传并解析文件 → 创建草稿文档 */
+  /** 上传并解析文件 → 创建草稿文档。请求在解析完成前不返回。 */
   async uploadAndCreateDocument(file: Express.Multer.File, meta: UploadParseDto = {}, actor?: AuthUser) {
     if (!file?.buffer?.length) {
       throw new BadRequestException('文件不能为空')
@@ -543,6 +543,7 @@ export class DocumentService {
     )
 
     const previewLen = Math.min(200, parsedContent.length)
+
     const result = {
       documentId: created.id,
       title,

@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-07-23 13:31:18
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-10-28 15:28:57
+ * @LastEditTime: 2026-12-18 15:42:35
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/document/document.controller.ts
  */
@@ -56,7 +56,7 @@ export class DocumentController {
   @RequirePermission(PermissionCode.documentCreate)
   @UseInterceptors(
     FileInterceptor('file', {
-      limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+      limits: { fileSize: 200 * 1024 * 1024 }, // 200MB
     }),
   )
   uploadAndParse(

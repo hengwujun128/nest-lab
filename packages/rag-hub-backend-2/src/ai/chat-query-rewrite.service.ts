@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-11-02 17:02:32
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-12-11 15:11:26
+ * @LastEditTime: 2026-12-18 17:18:20
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/ai/chat-query-rewrite.service.ts
  */
@@ -381,9 +381,9 @@ function summarizeHits(hits: ChunkHit[], limit = 5): string {
     .slice(0, limit)
     .map((hit, i) => {
       const heading = hit.heading ? ` / ${hit.heading}` : ''
-      const snippet = hit.content.replace(/\s+/g, ' ').trim().slice(0, 180)
+      //const snippet = hit.content.replace(/\s+/g, ' ').trim().slice(0, 180)
       const score = Number.isFinite(hit.score) ? hit.score.toFixed(2) : '-'
-      return `${i + 1}. ${hit.documentTitle}${heading}（分=${score}）\n${snippet}`
+      return `${i + 1}. ${hit.documentTitle}${heading}（分=${score}）\n${hit.content.trim()}`
     })
     .join('\n')
 }
