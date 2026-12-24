@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-07-23 13:31:18
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-12-18 15:42:35
+ * @LastEditTime: 2026-12-22 15:28:02
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/document/document.controller.ts
  */
@@ -35,6 +35,7 @@ import { PermissionCode } from '../common/constants/permissions'
 import { RequirePermission } from '../auth/decorators/require-permission.decorator'
 import { Roles } from 'src/auth/decorators/roles.decorator'
 import { RoleCode } from 'src/common/constants/roles'
+import { DocumentSocialService } from './document-social.service'
 
 /** 文档接口 */
 @Controller('documents')
@@ -42,6 +43,7 @@ export class DocumentController {
   constructor(
     private readonly documentService: DocumentService,
     private readonly reviewService: DocumentReviewService,
+    private readonly documentSocialService: DocumentSocialService,
   ) {}
 
   /** 创建文档 */
@@ -154,8 +156,11 @@ export class DocumentController {
   /** 查询文档详情（含正文） */
   @Get(':id')
   @RequirePermission(PermissionCode.documentList)
-  findOne(@Param('id') id: string, @CurrentUser() user: AuthUser) {
-    return this.documentService.findOne(id, true, user)
+  async findOne(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    // return this.documentService.findOne(id, true, user)
+    const doc = await this.documentService.findOne(id, true, user)
+    const flags = await this.documentSocialService.flags(id, user.userId)
+    return { ...doc, ...flags }
   }
 
   /** 更新文档 */

@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-09-15 16:19:17
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-09-17 10:39:15
+ * @LastEditTime: 2026-12-22 14:25:34
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/common/constants/permissions.ts
  */
@@ -15,6 +15,9 @@ export const PermissionCode = {
   documentEdit: 'document:edit',
   documentDelete: 'document:delete',
   documentReview: 'document:review',
+  documentCategory: 'document:category',
+  documentCategoryQuery: 'document:category:query',
+  documentVersion: 'document:version',
   search: 'search',
 } as const
 

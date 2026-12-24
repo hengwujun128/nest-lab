@@ -1,4 +1,11 @@
-import { Injectable, NotFoundException, BadRequestException, Logger, ForbiddenException } from '@nestjs/common'
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+  Logger,
+  ForbiddenException,
+  ConflictException,
+} from '@nestjs/common'
 import { InjectEntityManager } from '@nestjs/typeorm'
 import { InjectModel } from '@nestjs/mongoose'
 import { Model } from 'mongoose'
@@ -15,7 +22,7 @@ import { RustfsService } from '../storage/rustfs.service'
 import { DocumentPipelinePublisher } from '../mq/document-pipeline.publisher'
 
 import { FileParserService } from './parser/file-parser.service'
-import { decodeUploadFilename, getExtension, titleFromFilename } from './parser/utils/markdown.util'
+import { decodeUploadFilename, getExtension, stripNullBytes, titleFromFilename } from './parser/utils/markdown.util'
 import { canArchive, canEditContent, canPublishFrom, DocumentStatus } from './document-status'
 import { DocumentReviewService } from './document-review.service'
 import { PipelineOrchestrator } from '../pipeline/pipeline.orchestrator'
@@ -24,6 +31,8 @@ import { AuthUser } from '../auth/auth-user.interface'
 
 import { accessFromUser, canReadDocument, canWriteDocument } from './document-access'
 
+import { CategoryService } from './category.service'
+import { DocumentVersionService } from './document-version.service'
 /**
  * 文档服务
  * - 元数据：PostgreSQL（kh_document）
@@ -46,6 +55,8 @@ export class DocumentService {
     private readonly pipelinePublisher: DocumentPipelinePublisher,
     private readonly reviewService: DocumentReviewService,
     private readonly pipeline: PipelineOrchestrator,
+    private readonly categories: CategoryService,
+    private readonly versions: DocumentVersionService,
   ) {}
 
   /**
@@ -53,7 +64,7 @@ export class DocumentService {
    * 流程：生成雪花 ID → 写 Mongo 正文（拿 ObjectId）→ 写 Postgres 元数据
    * 若 Postgres 写入失败，回滚删除已写入的 Mongo 正文，避免脏数据
    */
-  async create(dto: CreateDocumentDto, actor?: AuthUser) {
+  async create(dto: CreateDocumentDto, actor: AuthUser) {
     const requestedStatus = dto.status ?? DocumentStatus.Draft
     // 创建时不允许直接设为 Archived / PendingReview
     if (requestedStatus !== DocumentStatus.Draft && requestedStatus !== DocumentStatus.Published) {
@@ -63,6 +74,8 @@ export class DocumentService {
     if (requestedStatus === DocumentStatus.Published && this.reviewService.isRequireApproval()) {
       throw new BadRequestException('开启审核时请先创建草稿，再提交发布/审核')
     }
+
+    const categoryId = await this.normalizeCategoryId(dto.categoryId)
 
     const id = nextSnowflakeId()
     const wordCount = this.countWords(dto.content)
@@ -88,7 +101,8 @@ export class DocumentService {
         title: dto.title,
         contentId,
         summary: dto.summary,
-        categoryId: dto.categoryId,
+        // categoryId: dto.categoryId,
+        categoryId,
         teamId: dto.teamId,
         authorId: dto.authorId ?? actor?.userId,
         coverImage: dto.coverImage,
@@ -106,13 +120,24 @@ export class DocumentService {
 
       const saved = await this.em.save(doc)
 
+      // 记录初始版本
+      await this.versions.recordInitial({
+        documentId: id,
+        version: 1,
+        title: dto.title,
+        content: dto.content,
+        summary: dto.summary ?? null,
+        wordCount,
+        userId: actor.userId,
+      })
+
       // 仅 Published 才建索引。需审时创建即 Published 已在上方拒绝，
       // 能走到这里的 Published 一定是免审；草稿不投 MQ。
       if (status === DocumentStatus.Published) {
         await this.safePublish(saved)
       }
 
-      return { ...saved, content: dto.content }
+      return { ...saved, content: dto.content, version: contentDoc.version }
     } catch (error) {
       // Postgres 失败：物理删除刚写入的 Mongo 正文
       await this.contentModel.deleteOne({ _id: contentDoc._id })
@@ -165,7 +190,10 @@ export class DocumentService {
     if (query.teamId) {
       qb.andWhere('doc.team_id = :teamId', { teamId: query.teamId })
     }
-    if (query.authorId) {
+
+    if (query.mine) {
+      qb.andWhere('doc.author_id = :authorId', { authorId: user.userId })
+    } else if (query.authorId) {
       qb.andWhere('doc.author_id = :authorId', { authorId: query.authorId })
     }
     if (query.status !== undefined) {
@@ -178,9 +206,15 @@ export class DocumentService {
       .take(pageSize)
 
     const [items, total] = await qb.getManyAndCount()
+    const names = await this.categories.namesByIds(
+      items.map((item) => item.categoryId).filter((id): id is string => Boolean(id)),
+    )
 
     return {
-      items,
+      items: items.map((item) => ({
+        ...item,
+        categoryName: item.categoryId ? (names.get(item.categoryId) ?? null) : null,
+      })),
       total,
       page,
       pageSize,
@@ -202,8 +236,10 @@ export class DocumentService {
       throw new ForbiddenException('无权查看该文档')
     }
 
+    const categoryName = await this.categoryNameOf(doc.categoryId)
+
     if (!withContent) {
-      return doc
+      return { ...doc, categoryName }
     }
 
     // 通过 content_id 拉取未删除的正文
@@ -211,6 +247,8 @@ export class DocumentService {
     return {
       ...doc,
       content: contentDoc?.content ?? '',
+      version: contentDoc?.version ?? null,
+      categoryName,
     }
   }
 
@@ -257,28 +295,74 @@ export class DocumentService {
     }
 
     let contentChanged = false
-    let newContent: string | undefined
+    const categoryId = dto.categoryId === undefined ? undefined : await this.normalizeCategoryId(dto.categoryId)
+    let updatedContent: { content: string; version: number } | undefined
 
     // —— 正文变更(主要是更新 mongoDB 中的正文) ——
     if (dto.content !== undefined) {
+      if (typeof dto.content !== 'string') throw new BadRequestException('正文必须是字符串')
+      if (dto.version === undefined) throw new BadRequestException('保存正文需要提供 version')
       contentChanged = true
-      newContent = dto.content
+
+      dto.content = stripNullBytes(dto.content)
+
       const contentSummary = dto.summary ?? this.buildContentSummary(dto.content)
-      const result = await this.contentModel.updateOne(
-        { _id: doc.contentId, deleted: false },
-        {
-          $set: {
-            content: dto.content,
-            contentLength: dto.content.length,
-            contentSummary,
-          },
-          $inc: { version: 1 }, // 版本号 +1
-        },
-      )
-      if (result.matchedCount === 0) {
+      // 查询MongoDB中的正文
+      const previous = await this.contentModel.findOne({ _id: doc.contentId, deleted: false }).lean()
+      if (!previous) {
         throw new BadRequestException(`Document content ${doc.contentId} not found`)
       }
-      doc.wordCount = this.countWords(dto.content)
+      // 获取旧版本号(mongoDB中的版本号)
+      const oldVersion = previous.version
+      const conflict = '正文已被修改，请保留本地编辑并获取最新版本后合并'
+      if (dto.version !== oldVersion) throw new ConflictException(conflict)
+
+      // 更新MongoDB中的正文
+      const updated = await this.contentModel
+        .findOneAndUpdate(
+          {
+            _id: doc.contentId,
+            deleted: false,
+            // 在写入时再次匹配版本，避免两个请求同时通过上面的检查。
+            version: dto.version,
+          },
+          {
+            $set: {
+              content: dto.content,
+              contentLength: dto.content.length,
+              contentSummary,
+            },
+            $inc: { version: 1 },
+          },
+          { returnDocument: 'after' },
+        )
+        .lean()
+      if (!updated) throw new ConflictException(conflict)
+      updatedContent = updated
+      const nextTitle = dto.title ?? doc.title
+      const nextSummary = dto.summary ?? doc.summary ?? null
+      const nextWordCount = this.countWords(dto.content)
+      await this.versions.recordContentChange({
+        previous: {
+          documentId: doc.id,
+          version: oldVersion,
+          title: doc.title,
+          content: previous.content ?? '',
+          summary: doc.summary ?? null,
+          wordCount: doc.wordCount ?? 0,
+          userId: actor.userId,
+        },
+        next: {
+          documentId: doc.id,
+          version: updated.version,
+          title: nextTitle,
+          content: dto.content,
+          summary: nextSummary,
+          wordCount: nextWordCount,
+          userId: actor.userId,
+        },
+      })
+      doc.wordCount = nextWordCount
     } else if (dto.summary !== undefined) {
       // 只改摘要时，同步 Mongo 侧预览字段
       await this.contentModel.updateOne(
@@ -290,7 +374,7 @@ export class DocumentService {
     // —— 元数据字段（有传才覆盖）——
     if (dto.title !== undefined) doc.title = dto.title
     if (dto.summary !== undefined) doc.summary = dto.summary
-    if (dto.categoryId !== undefined) doc.categoryId = dto.categoryId
+    if (categoryId !== undefined) doc.categoryId = categoryId
     if (dto.teamId !== undefined) doc.teamId = dto.teamId
     if (dto.coverImage !== undefined) doc.coverImage = dto.coverImage
     if (dto.tags !== undefined) doc.tags = dto.tags
@@ -298,8 +382,9 @@ export class DocumentService {
     if (dto.isPublic !== undefined) doc.isPublic = dto.isPublic
     doc.updateBy = actor.userId
 
-    const saved = await this.em.save(doc)
-    const finalContent = newContent ?? (await this.loadContent(doc.contentId))
+    const saved = await this.em.save(doc) //元数据保存成功, 返回的是更新后的对象
+    const finalContent =
+      updatedContent ?? (await this.contentModel.findOne({ _id: doc.contentId, deleted: false }).lean())
 
     // 如果可见性发生了变化，则需要同步索引,
     const visibilityChanged = saved.isPublic !== oldIsPublic || (saved.teamId ?? null) !== oldTeamId
@@ -308,7 +393,11 @@ export class DocumentService {
     // 改公开/团队必须立刻刷索引，否则 search 会继续按旧 isPublic 放行(因此,这里要把 visibilityChanged 同步给三个消费者)
     await this.syncPipelineAfterUpdate(saved, oldStatus, saved.status, contentChanged, visibilityChanged)
 
-    return { ...saved, content: finalContent }
+    return {
+      ...saved,
+      content: finalContent?.content ?? '',
+      version: finalContent?.version ?? null,
+    }
   }
 
   /* -------------------------------------------------------------------------- */
@@ -474,7 +563,7 @@ export class DocumentService {
   }
 
   /** 上传并解析文件 → 创建草稿文档。请求在解析完成前不返回。 */
-  async uploadAndCreateDocument(file: Express.Multer.File, meta: UploadParseDto = {}, actor?: AuthUser) {
+  async uploadAndCreateDocument(file: Express.Multer.File, meta: UploadParseDto = {}, actor: AuthUser) {
     if (!file?.buffer?.length) {
       throw new BadRequestException('文件不能为空')
     }
@@ -546,6 +635,7 @@ export class DocumentService {
 
     const result = {
       documentId: created.id,
+      version: created.version,
       title,
       fileUrl,
       fileSize: file.size,
@@ -598,6 +688,19 @@ export class DocumentService {
         this.logger.warn(`可见性同步失败（不影响文档保存）：documentId=${doc.id}, ${message}`)
       }
     }
+  }
+
+  private async normalizeCategoryId(categoryId?: string | null) {
+    const next = categoryId?.trim() || null
+    if (!next) return null
+    await this.categories.assertActive(next)
+    return next
+  }
+
+  private async categoryNameOf(categoryId?: string | null) {
+    if (!categoryId) return null
+    const names = await this.categories.namesByIds([categoryId])
+    return names.get(categoryId) ?? null
   }
 
   /** 从 Mongo 读取正文（publish / 审核通过后建索引用） */

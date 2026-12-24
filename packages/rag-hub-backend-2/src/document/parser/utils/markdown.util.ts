@@ -2,10 +2,23 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-07-24 15:31:47
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-07-24 15:32:02
+ * @LastEditTime: 2026-12-22 11:24:23
  * @Description:
- * @FilePath: /nest-lab/packages/rag-hub-backend-1/src/document/parser/utils/markdown.util.ts
+ * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/document/parser/utils/markdown.util.ts
  */
+
+/**
+ * 去掉 NUL。PostgreSQL UTF-8 文本拒绝 0x00，MinerU 解析出的列表符有时会变成这个字节。
+ * TIPS: MinerU 解析出的 Markdown，列表前夹了一个不可见的 NUL
+ * const parsed = '- 第一条\n\u0000- 第二条'
+ * stripNullBytes(parsed)
+ * // => '- 第一条\n- 第二条'
+ */
+export function stripNullBytes(text: string): string {
+  if (!text || !text.includes('\u0000')) return text
+  return text.replaceAll('\u0000', '')
+}
+
 /** 规范化 Markdown：统一换行，压缩连续空行，去首尾空白 */
 export function cleanMarkdown(text: string): string {
   if (!text) return ''

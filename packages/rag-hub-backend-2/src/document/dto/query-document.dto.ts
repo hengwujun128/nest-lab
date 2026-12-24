@@ -2,12 +2,12 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-07-23 10:46:24
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-07-23 10:46:37
+ * @LastEditTime: 2026-12-23 09:44:50
  * @Description:
- * @FilePath: /rag-hub-backend/src/document/dto/query-document.dto.ts
+ * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/document/dto/query-document.dto.ts
  */
-import { Type } from 'class-transformer'
-import { IsInt, IsOptional, IsString, Max, Min } from 'class-validator'
+import { Type, Transform } from 'class-transformer'
+import { IsInt, IsOptional, IsString, Max, Min, IsBoolean } from 'class-validator'
 
 /** 文档列表查询 */
 export class QueryDocumentDto {
@@ -30,6 +30,12 @@ export class QueryDocumentDto {
   @IsOptional()
   @IsString()
   authorId?: string
+
+  /** 只看当前登录用户自己的文档（含草稿） */
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  @IsBoolean()
+  mine?: boolean
 
   /** 状态 */
   @IsOptional()

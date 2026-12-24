@@ -2,7 +2,7 @@
  * @Author: 张泽全 hengwujun128@gmail.com
  * @Date: 2026-07-21 16:44:36
  * @LastEditors: 张泽全 hengwujun128@gmail.com
- * @LastEditTime: 2026-12-16 14:00:58
+ * @LastEditTime: 2026-12-22 15:59:02
  * @Description:
  * @FilePath: /nest-lab/packages/rag-hub-backend-2/src/app.module.ts
  */
@@ -41,6 +41,15 @@ import { AiModule } from './ai/ai.module'
 /* ----------------------------------- V13 ---------------------------------- */
 import { AiSessionEntity } from './ai/entities/ai-session.entity'
 import { AiMessageEntity } from './ai/entities/ai-message.entity'
+
+import { CategoryEntity } from './document/entities/category.entity'
+import { CommentEntity } from './document/entities/comment.entity'
+import { DocumentLikeEntity } from './document/entities/document-like.entity'
+import { DocumentFavoriteEntity } from './document/entities/document-favorite.entity'
+import { DocumentShareEntity } from './document/entities/document-share.entity'
+import { DocumentVersionEntity } from './document/entities/document-version.entity'
+import { NotificationEntity } from './notification/notification.entity'
+import { NotificationModule } from './notification/notification.module'
 
 @Module({
   imports: [
@@ -91,6 +100,13 @@ import { AiMessageEntity } from './ai/entities/ai-message.entity'
           TeamMemberEntity,
           AiSessionEntity,
           AiMessageEntity,
+          CategoryEntity,
+          CommentEntity,
+          DocumentLikeEntity,
+          DocumentFavoriteEntity,
+          DocumentShareEntity,
+          DocumentVersionEntity,
+          NotificationEntity,
         ],
         synchronize: false, // 继续关着，别靠 sync 建表
       }),
@@ -104,6 +120,7 @@ import { AiMessageEntity } from './ai/entities/ai-message.entity'
         ),
       }),
     }),
+    NotificationModule,
     DocumentModule,
     AuthModule,
     TeamModule,
