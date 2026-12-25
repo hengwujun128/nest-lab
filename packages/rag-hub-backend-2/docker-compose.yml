@@ -9,7 +9,7 @@ services:
   rabbitmq:
     image: rabbitmq:3.13-management
     container_name: rag-hub-backend-2-rabbitmq
-    restart: unless-stopped
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
     ports:
       - '5672:5672'
       - '15672:15672'
@@ -38,7 +38,7 @@ services:
       - ES_JAVA_OPTS=-Xms512m -Xmx512m
     volumes:
       - ./volumes/es/data:/usr/share/elasticsearch/data
-    restart: always
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
 
   # Kibana 须与 ES 主版本一致
   kibana:
@@ -50,7 +50,7 @@ services:
       - ELASTICSEARCH_HOSTS=http://es:9200
     volumes:
       - ./volumes/kibana:/usr/share/kibana/data
-    restart: always
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
     depends_on:
       - es
 
@@ -68,4 +68,4 @@ services:
     volumes:
       - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/neo4j/data:/data
       - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/neo4j/logs:/logs
-    restart: unless-stopped
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。

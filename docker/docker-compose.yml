@@ -10,7 +10,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     container_name: nest-lab-postgres
-    restart: always
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
     environment:
       POSTGRES_USER: user
       POSTGRES_PASSWORD: 123456
@@ -47,7 +47,7 @@ services:
   mongodb:
     image: mongo:7-jammy
     container_name: nest-lab-mongodb
-    restart: always
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
     environment:
       MONGO_INITDB_ROOT_USERNAME: mongo_user
       MONGO_INITDB_ROOT_PASSWORD: mongo_pass123
@@ -78,7 +78,7 @@ services:
   mongo-express:
     image: mongo-express:1.0.2-20-alpine3.19
     container_name: nest-lab-mongo-express
-    restart: always
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
     ports:
       - '8081:8081'
     environment:
@@ -98,7 +98,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: nest-lab-redis
-    restart: unless-stopped
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
     ports:
       - '6379:6379'
     volumes:
@@ -114,7 +114,7 @@ services:
   redisinsight:
     image: redis/redisinsight:2.50
     container_name: nest-lab-redisinsight
-    restart: always
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
     ports:
       - '5540:5540'
     volumes:
@@ -131,7 +131,7 @@ services:
   rustfs:
     image: rustfs/rustfs:latest
     container_name: nest-lab-rustfs
-    restart: unless-stopped
+    restart: "no"  # 本地按需启动，Docker 重启后保持停止。
     ports:
       - '9000:9000'
       - '9001:9001'
